@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VTP2 run viewer</title>
+<meta name="claude:search" content="Interactive 3D viewer for simulated printed threads. The thread is drawn as shaded tubes over the print bed on a deep green stage, with a time scrubber to play the run and a side panel to colour it by temperature, solid fraction, deposition time, radius, speed or height. Click a strand to read its values. A small WebGL rod-simulation player, like a one-curve ParaView.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+  --bg:light-dark(#ffffff,#0e1916);--ink:light-dark(#0d1f1b,#e4eee8);--muted:light-dark(#4a5d57,#9cb2a9);
+  --rule:light-dark(#dbe4e0,#22332d);--field:light-dark(#f2f6f4,#15241f);
+  --stage:light-dark(#00463c,#00352d);--lime:#e6f5c8;--coral:#ff6f59;--accent:light-dark(#00463c,#8fdcbc)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+#app{display:grid;grid-template-columns:minmax(0,1fr) 360px;grid-template-rows:minmax(0,1fr) auto;height:100%}
+#stage{grid-area:1/1;position:relative;background:var(--stage);overflow:hidden;color:var(--lime)}
+#gl{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+#gl:active{cursor:grabbing}
+#hud{position:absolute;left:max(16px,2vw);top:14px;right:16px;pointer-events:none}
+h1{font:700 clamp(24px,2.6vw,36px)/1.05 "Inter Tight",Inter,system-ui,sans-serif;margin:0;color:var(--lime);max-width:30ch}
+#sub{margin:6px 0 0;font-size:14px;opacity:.82}
+#readout{margin:10px 0 0;font-size:15px;font-variant-numeric:tabular-nums}
+#views{position:absolute;right:12px;bottom:12px;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;max-width:calc(100% - 24px)}
+#views button{background:rgba(0,0,0,.28);color:var(--lime);border:1px solid rgba(230,245,200,.35);border-radius:22px;min-height:44px;padding:0 14px;font:600 14px Inter,system-ui,sans-serif;cursor:pointer}
+#views button:hover{background:rgba(230,245,200,.14)}
+#msg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;font-size:16px;pointer-events:none}
+#msg.err{color:#fff}#msg.err span{background:#b3261e;padding:12px 16px;border-radius:8px;max-width:60ch}
+#bar{grid-area:2/1;background:var(--stage);color:var(--lime);display:flex;gap:12px;align-items:center;padding:10px max(16px,2vw) 14px;flex-wrap:wrap;border-top:1px solid rgba(230,245,200,.18)}
+#play{width:44px;height:44px;border-radius:50%;border:0;background:var(--lime);color:#00463c;cursor:pointer;display:grid;place-items:center;flex:none}
+#play svg{width:18px;height:18px;fill:currentColor}
+#slider{flex:1 1 220px;accent-color:var(--lime);height:44px;margin:0}
+#bar label{display:flex;align-items:center;gap:6px;font-size:14px}
+#bar select{background:transparent;color:var(--lime);border:1px solid rgba(230,245,200,.4);border-radius:8px;min-height:44px;font:16px Inter,system-ui,sans-serif;padding:0 8px}
+#bar select option{color:#0d1f1b;background:#fff}
+#bar input[type=checkbox]{accent-color:var(--lime);width:20px;height:20px}
+#panel{grid-area:1/2/3/3;overflow-y:auto;padding:20px 20px 32px;border-left:1px solid var(--rule)}
+#panel section{padding:16px 0;border-bottom:1px solid var(--rule)}
+#panel section:first-child{padding-top:0}
+h2{font:600 15px/1.3 Inter,system-ui,sans-serif;margin:0 0 10px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
+.row>label{font-size:14px;color:var(--muted)}
+#panel select,#panel input[type=number]{font:16px Inter,system-ui,sans-serif;color:var(--ink);background:var(--field);border:1px solid var(--rule);border-radius:8px;min-height:44px;padding:0 10px}
+#panel select{width:100%}
+#panel input[type=number]{width:7.5em;font-variant-numeric:tabular-nums}
+#panel button{font:600 14px Inter,system-ui,sans-serif;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--accent);color:var(--accent);background:transparent;cursor:pointer}
+.check{display:flex;align-items:center;gap:10px;min-height:40px;font-size:15px;cursor:pointer}
+.check input{accent-color:var(--accent);width:20px;height:20px;margin:0}
+:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
+#legend{margin-top:12px}
+#ramp{height:14px;border-radius:4px}
+#ticks{display:flex;justify-content:space-between;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums;margin-top:4px}
+#pick table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+#pick td{padding:5px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+#pick td:last-child{text-align:right;padding-left:12px}
+#pick p,.note{font-size:14px;color:var(--muted);margin:0}
+.note{margin-top:8px}
+details summary{cursor:pointer;font-weight:600;font-size:15px;min-height:32px}
+.kv{font-size:13px;margin-top:8px}
+.kv h3{font:600 13px Inter,system-ui,sans-serif;margin:12px 0 4px;color:var(--muted)}
+.kv div{display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-bottom:1px solid var(--rule)}
+.kv div span:last-child{text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.keys{font-size:13px;color:var(--muted);margin:0}
+[hidden]{display:none!important}
+@media (max-width:860px){
+  html,body{height:auto}
+  #app{display:block;height:auto}
+  #stage{height:64vh;min-height:340px}
+  #panel{border:0;padding:16px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <main id="stage">
+    <canvas id="gl" aria-label="3D view of the thread. Drag to rotate, scroll to zoom, click a strand to read its values."></canvas>
+    <div id="hud">
+      <h1 id="title">VTP2 run viewer</h1>
+      <p id="sub"></p>
+      <p id="readout"></p>
+    </div>
+    <div id="views">
+      <button id="v-fit" title="Fit the whole thread">Fit all</button>
+      <button id="v-near" title="Frame the nozzle and the thread near it">Near nozzle</button>
+      <button id="v-iso">Iso</button>
+      <button id="v-top">Top</button>
+      <button id="v-front">Front</button>
+      <button id="v-side">Side</button>
+    </div>
+    <div id="msg"><span>Loading run data…</span></div>
+  </main>
+  <div id="bar">
+    <button id="play" aria-label="Play"><svg viewBox="0 0 20 20" id="play-icon"><path d="M5 3l12 7-12 7z"/></svg></button>
+    <input id="slider" type="range" min="0" max="0" value="0" step="1" aria-label="Frame">
+    <label for="speed">Speed <select id="speed"></select></label>
+    <label for="loop"><input id="loop" type="checkbox" checked> Loop</label>
+  </div>
+  <aside id="panel">
+    <section id="runbox" hidden>
+      <h2><label for="run">Run</label></h2>
+      <select id="run"></select>
+    </section>
+    <section>
+      <h2>Colour</h2>
+      <div class="row"><select id="field" aria-label="Colour by"></select></div>
+      <div class="row"><select id="cmap" aria-label="Colour map"></select></div>
+      <div id="rangebox">
+        <div class="row">
+          <input id="rmin" type="number" step="any" aria-label="Range minimum">
+          <label for="rmax">to</label>
+          <input id="rmax" type="number" step="any" aria-label="Range maximum">
+          <button id="rreset" title="Range across the whole run">Reset</button>
+        </div>
+        <label class="check"><input id="rauto" type="checkbox"> Fit range to each frame</label>
+        <div id="legend"><div id="ramp"></div><div id="ticks"><span id="t0"></span><span id="t1"></span><span id="t2"></span></div></div>
+      </div>
+    </section>
+    <section>
+      <h2>Show</h2>
+      <label class="check" id="weldrow"><input id="welds" type="checkbox" checked> Welds</label>
+      <label class="check"><input id="nozzle" type="checkbox" checked> Nozzle</label>
+      <label class="check"><input id="grid" type="checkbox" checked> Bed grid (moves with the belt)</label>
+      <label class="check"><input id="follow" type="checkbox"> Follow the nozzle</label>
+      <div class="row"><label for="tube">Tube thickness</label>
+        <select id="tube" style="width:auto"><option value="1">True radius</option><option value="2">2×</option><option value="4">4×</option></select></div>
+    </section>
+    <section id="pick">
+      <h2>Vertex</h2>
+      <p id="pick-empty">Click a strand to read its values. The vertex stays selected as you play, by index.</p>
+      <table id="pick-table" hidden><tbody id="pick-body"></tbody></table>
+    </section>
+    <section id="notebox" hidden><h2>Notes</h2><div id="notes"></div></section>
+    <section>
+      <details id="infobox"><summary>Run details</summary><div class="kv" id="info"></div></details>
+    </section>
+    <section>
+      <p class="keys">Drag to rotate · right-drag or shift-drag to pan · scroll or pinch to zoom · click a strand for its values · double-click to centre there · Space plays · ← → step a frame.</p>
+      <div class="row" id="savebox" hidden><button id="save">Save image</button></div>
+    </section>
+  </aside>
+</div>
+<!--VTP2-RUNS-->
+<script>
+{
+const $ = id => document.getElementById(id);
+const NAN16 = 65535, SENTINEL = -3e38;
+const MAPS = {
+  ember: ['Cold to hot', ['#313695','#4575b4','#74add1','#abd9e9','#fee090','#fdae61','#f46d43','#d73027']],
+  viridis: ['Viridis', ['#440154','#482475','#414487','#355f8d','#2a788e','#21918c','#22a884','#44bf70','#7ad151','#fde725']],
+  cividis: ['Cividis', ['#00224e','#123570','#3b496c','#575d6d','#707173','#8a8678','#a59c74','#c3b369','#e1cc55','#fee838']],
+  turbo: ['Turbo', ['#30123b','#4662d7','#36aaf9','#1ae4b6','#72fe5e','#c8ef34','#faba39','#f66b19','#ca2a04','#7a0403']],
+};
+const MAP_KEYS = Object.keys(MAPS);
+const DEFAULT_MAP = {T: 'ember'};
+const SPEEDS = [0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20];
+
+// ------------------------------------------------------------------ small helpers
+function fmt(v, unit) {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  const a = Math.abs(v);
+  let s = a >= 1000 ? v.toFixed(0) : a >= 100 ? v.toFixed(1) : a >= 1 ? v.toFixed(2) : a === 0 ? '0' : v.toPrecision(3);
+  return unit ? s + ' ' + unit : s;
+}
+function roundTo(v, span) {  // as many decimals as a thousandth of the span needs
+  const d = Math.max(0, Math.min(6, -Math.floor(Math.log10(Math.max(span, 1e-12) / 1000))));
+  return +v.toFixed(d);
+}
+function hexRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+function cssRgb(el) {
+  const m = getComputedStyle(el).backgroundColor.match(/[\d.]+/g) || ['0', '70', '60'];
+  return m.slice(0, 3).map(v => +v / 255);
+}
+function showMsg(text, err) {
+  const m = $('msg'); m.hidden = !text; m.classList.toggle('err', !!err);
+  m.firstChild.textContent = text || '';
+}
+function niceStep(x) {
+  const p = Math.pow(10, Math.floor(Math.log10(x))), f = x / p;
+  return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * p;
+}
+
+// ------------------------------------------------------------------ matrices (column-major)
+function persp(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+}
+function lookAt(e, c, u) {
+  let zx = e[0] - c[0], zy = e[1] - c[1], zz = e[2] - c[2], l = Math.hypot(zx, zy, zz);
+  zx /= l; zy /= l; zz /= l;
+  let xx = u[1] * zz - u[2] * zy, xy = u[2] * zx - u[0] * zz, xz = u[0] * zy - u[1] * zx;
+  l = Math.hypot(xx, xy, xz); xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return new Float32Array([xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+    -(xx * e[0] + xy * e[1] + xz * e[2]), -(yx * e[0] + yy * e[1] + yz * e[2]), -(zx * e[0] + zy * e[1] + zz * e[2]), 1]);
+}
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k]; o[i * 4 + j] = s;
+  }
+  return o;
+}
+const IDENT = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+// ------------------------------------------------------------------ data
+async function inflate(b64) {
+  const bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return await new Response(stream).arrayBuffer();
+}
+function undelta(codes, sizes) {
+  const out = []; let prev = new Uint16Array(0), o = 0;
+  for (const s of sizes) {
+    const a = new Uint16Array(s), m = Math.min(s, prev.length);
+    for (let i = 0; i < m; i++) a[i] = codes[o + i] + prev[i];  // Uint16Array stores modulo 2^16
+    for (let i = m; i < s; i++) a[i] = codes[o + i];
+    o += s; out.push(a); prev = a;
+  }
+  return out;
+}
+async function decodeRun(payload) {
+  const meta = payload.meta, buf = await inflate(payload.data);
+  const sec = (name, T) => { const [o, n] = meta.sections[name]; return new T(buf, o, n / T.BYTES_PER_ELEMENT); };
+  const counts = meta.counts;
+  const run = {meta, q: undelta(sec('x', Uint16Array), counts.map(c => 3 * c)), f: {}, welds: null};
+  for (const fd of meta.fields) run.f[fd.name] = undelta(sec(fd.section, Uint16Array), counts);
+  if (meta.welds) {
+    const all = sec(meta.welds.section, Int32Array); let o = 0;
+    run.welds = meta.welds.counts.map(c => { const w = all.subarray(2 * o, 2 * (o + c)); o += c; return w; });
+  }
+  run.nmax = Math.max(...counts);
+  return run;
+}
+function positions(run, k) {
+  const q = run.q[k], lo = run.meta.lo, sp = run.meta.span, P = new Float32Array(q.length);
+  const s0 = sp[0] / 65535, s1 = sp[1] / 65535, s2 = sp[2] / 65535;
+  for (let i = 0; i < q.length; i += 3) {
+    P[i] = lo[0] + q[i] * s0; P[i + 1] = lo[1] + q[i + 1] * s1; P[i + 2] = lo[2] + q[i + 2] * s2;
+  }
+  return P;
+}
+function fieldValues(run, name, k) {
+  const fd = run.meta.fields.find(f => f.name === name), c = run.f[name][k], v = new Float32Array(c.length);
+  const sc = (fd.hi - fd.lo) / (NAN16 - 1);
+  for (let i = 0; i < c.length; i++) v[i] = c[i] === NAN16 ? NaN : fd.lo + c[i] * sc;
+  return v;
+}
+
+// ------------------------------------------------------------------ WebGL
+const canvas = $('gl');
+const gl = canvas.getContext('webgl2', {antialias: true, alpha: false});
+
+const MESH_VS = `#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in float aVal;
+uniform mat4 uProj, uView, uModel;
+out vec3 vN; out vec3 vV; out float vVal;
+void main(){ vec4 w = uModel*vec4(aPos,1.0); vec4 pv = uView*w; vV = pv.xyz;
+  vN = mat3(uView)*(mat3(uModel)*aNrm); vVal = aVal; gl_Position = uProj*pv; }`;
+const MESH_FS = `#version 300 es
+precision highp float;
+in vec3 vN; in vec3 vV; in float vVal;
+uniform sampler2D uMap; uniform float uRow; uniform vec2 uRange; uniform int uMode; uniform vec3 uSolid; uniform vec3 uNone;
+out vec4 o;
+void main(){
+  vec3 N = normalize(vN), V = normalize(-vV);
+  if (dot(N,V) < 0.0) N = -N;
+  vec3 base;
+  if (uMode == 1) base = uSolid;
+  else if (vVal < -1e37) base = uNone;
+  else { float t = clamp((vVal-uRange.x)/max(uRange.y-uRange.x,1e-30),0.0,1.0); base = texture(uMap, vec2(t,uRow)).rgb; }
+  vec3 L = normalize(vec3(-0.45,0.65,0.62)); vec3 H = normalize(L+V);
+  float d = max(dot(N,L),0.0), f = max(dot(N,V),0.0), s = pow(max(dot(N,H),0.0),56.0);
+  o = vec4(base*(0.30+0.52*d+0.22*f) + 0.22*s, 1.0);
+}`;
+const FLAT_VS = `#version 300 es
+layout(location=0) in vec3 aPos; uniform mat4 uProj, uView; uniform float uSize;
+void main(){ gl_Position = uProj*(uView*vec4(aPos,1.0)); gl_PointSize = uSize; }`;
+const FLAT_FS = `#version 300 es
+precision mediump float; uniform vec4 uColor; uniform int uShape; out vec4 o;
+void main(){
+  if (uShape > 0) { vec2 p = gl_PointCoord*2.0-1.0; float r = dot(p,p); if (r > 1.0) discard; if (uShape == 2 && r < 0.40) discard; }
+  o = uColor; }`;
+
+function compile(vs, fs) {
+  const mk = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); u[a.name] = gl.getUniformLocation(p, a.name); }
+  return {p, u};
+}
+function vao(attribs, index) {
+  const v = gl.createVertexArray(); gl.bindVertexArray(v);
+  for (const [loc, buf, size] of attribs) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  }
+  if (index) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, index);
+  gl.bindVertexArray(null);
+  return v;
+}
+
+let mesh, flat, mapTex;
+const G = {};  // GPU buffers and counts
+function initGL() {
+  mesh = compile(MESH_VS, MESH_FS); flat = compile(FLAT_VS, FLAT_FS);
+  // colour maps: one 256-texel row per map
+  const W = 256, H = MAP_KEYS.length, px = new Uint8Array(W * H * 4);
+  MAP_KEYS.forEach((key, r) => {
+    const stops = MAPS[key][1].map(hexRgb);
+    for (let i = 0; i < W; i++) {
+      const t = i / (W - 1) * (stops.length - 1), j = Math.min(Math.floor(t), stops.length - 2), f = t - j;
+      for (let c = 0; c < 3; c++) px[(r * W + i) * 4 + c] = Math.round(stops[j][c] * (1 - f) + stops[j + 1][c] * f);
+      px[(r * W + i) * 4 + 3] = 255;
+    }
+  });
+  mapTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, mapTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  for (const k of ['tpos', 'tnrm', 'tval', 'tidx', 'npos', 'nnrm', 'nidx', 'grid', 'bed', 'weld', 'mark']) G[k] = gl.createBuffer();
+  G.tube = vao([[0, G.tpos, 3], [1, G.tnrm, 3], [2, G.tval, 1]], G.tidx);
+  G.noz = vao([[0, G.npos, 3], [1, G.nnrm, 3]], G.nidx);
+  for (const k of ['grid', 'bed', 'weld', 'mark']) G[k + 'V'] = vao([[0, G[k], 3]]);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+
+// tube mesh for up to nmax vertices with S sides; the index buffer for n vertices is a prefix of the full one
+function allocTubes(nmax) {
+  const S = nmax > 40000 ? 6 : nmax > 12000 ? 8 : 12;
+  G.S = S; G.cap = nmax;
+  G.pos = new Float32Array(nmax * S * 3); G.nrm = new Float32Array(nmax * S * 3); G.val = new Float32Array(nmax * S);
+  const idx = new Uint32Array(Math.max(nmax - 1, 0) * S * 6);
+  let o = 0;
+  for (let i = 0; i < nmax - 1; i++) for (let s = 0; s < S; s++) {
+    const a = i * S + s, b = i * S + (s + 1) % S, c = a + S, d = b + S;
+    idx[o++] = a; idx[o++] = c; idx[o++] = b; idx[o++] = b; idx[o++] = c; idx[o++] = d;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.tpos); gl.bufferData(gl.ARRAY_BUFFER, G.pos.byteLength, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.tnrm); gl.bufferData(gl.ARRAY_BUFFER, G.nrm.byteLength, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.tval); gl.bufferData(gl.ARRAY_BUFFER, G.val.byteLength, gl.DYNAMIC_DRAW);
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, G.tidx); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  G.cs = []; G.sn = [];
+  for (let s = 0; s < S; s++) { G.cs.push(Math.cos(2 * Math.PI * s / S)); G.sn.push(Math.sin(2 * Math.PI * s / S)); }
+}
+function buildTubes(P, R, n) {
+  const S = G.S, pos = G.pos, nrm = G.nrm;
+  let tx = 0, ty = 0, tz = 1, nx = 1, ny = 0, nz = 0;
+  for (let i = 0; i < n; i++) {
+    const i0 = Math.max(i - 1, 0) * 3, i1 = Math.min(i + 1, n - 1) * 3;
+    let dx = P[i1] - P[i0], dy = P[i1 + 1] - P[i0 + 1], dz = P[i1 + 2] - P[i0 + 2], l = Math.hypot(dx, dy, dz);
+    if (l > 1e-12) { tx = dx / l; ty = dy / l; tz = dz / l; }
+    // parallel transport of the normal: project the previous one onto the new normal plane
+    let d = nx * tx + ny * ty + nz * tz;
+    let mx = nx - d * tx, my = ny - d * ty, mz = nz - d * tz, ml = Math.hypot(mx, my, mz);
+    if (i === 0 || ml < 1e-6) {
+      const ax = Math.abs(tz) < 0.9 ? 0 : 1, az = Math.abs(tz) < 0.9 ? 1 : 0;
+      d = ax * tx + az * tz; mx = ax - d * tx; my = -d * ty; mz = az - d * tz; ml = Math.hypot(mx, my, mz);
+    }
+    nx = mx / ml; ny = my / ml; nz = mz / ml;
+    const bx = ty * nz - tz * ny, by = tz * nx - tx * nz, bz = tx * ny - ty * nx;
+    const r = R[i], px = P[3 * i], py = P[3 * i + 1], pz = P[3 * i + 2];
+    for (let s = 0; s < S; s++) {
+      const c = G.cs[s], sn = G.sn[s], o = (i * S + s) * 3;
+      const ex = c * nx + sn * bx, ey = c * ny + sn * by, ez = c * nz + sn * bz;
+      nrm[o] = ex; nrm[o + 1] = ey; nrm[o + 2] = ez;
+      pos[o] = px + r * ex; pos[o + 1] = py + r * ey; pos[o + 2] = pz + r * ez;
+    }
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.tpos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos, 0, n * S * 3);
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.tnrm); gl.bufferSubData(gl.ARRAY_BUFFER, 0, nrm, 0, n * S * 3);
+  G.n = n;
+}
+function uploadValues(V, n) {
+  const S = G.S, val = G.val;
+  for (let i = 0; i < n; i++) { const v = V ? V[i] : 0, w = Number.isNaN(v) ? SENTINEL : v; for (let s = 0; s < S; s++) val[i * S + s] = w; }
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.tval); gl.bufferSubData(gl.ARRAY_BUFFER, 0, val, 0, n * S);
+}
+// nozzle: a brass frustum, tip at the origin, opening along +z (oriented per frame by a model matrix)
+function buildNozzle(r) {
+  const S = 28, rb = 2 * r, rt = 4.5 * r, h = 7 * r, pos = [], nrm = [], idx = [];
+  const slope = (rt - rb) / h, nl = Math.hypot(1, slope);
+  for (let s = 0; s <= S; s++) {
+    const a = 2 * Math.PI * s / S, c = Math.cos(a), sn = Math.sin(a);
+    pos.push(rb * c, rb * sn, 0, rt * c, rt * sn, h);
+    nrm.push(c / nl, sn / nl, -slope / nl, c / nl, sn / nl, -slope / nl);
+  }
+  for (let s = 0; s < S; s++) { const a = 2 * s; idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }
+  const top = pos.length / 3; pos.push(0, 0, h); nrm.push(0, 0, 1);
+  for (let s = 0; s <= S; s++) { const a = 2 * Math.PI * s / S; pos.push(rt * Math.cos(a), rt * Math.sin(a), h); nrm.push(0, 0, 1); }
+  for (let s = 0; s < S; s++) idx.push(top, top + 1 + s, top + 2 + s);
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.npos); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, G.nnrm); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(nrm), gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, G.nidx); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+  G.nidxCount = idx.length;
+}
+function setLines(buf, arr) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+  return arr.length / 3;
+}
+
+// ------------------------------------------------------------------ state
+const st = {
+  runs: [], cache: new Map(), run: null, k: 0, P: null, n: 0, V: null,
+  field: null, map: 'viridis', range: [0, 1], auto: false, tube: 1,
+  show: {welds: true, nozzle: true, grid: true}, follow: false, pick: -1,
+  playing: false, simT: 0, wall: 0, speed: 1, loop: true,
+};
+const cam = {target: [0, 0, 0], dist: 100, az: -0.97, el: 0.45, fov: 35 * Math.PI / 180};
+let stageRGB = [0, 0.27, 0.24], frameQueued = false, proj = IDENT, view = IDENT, mvp = IDENT;
+
+function radii(run, k, n) {
+  const R = new Float32Array(n), r0 = run.meta.radius_mm * st.tube;
+  if (run.f.radius) {
+    const v = fieldValues(run, 'radius', k);
+    for (let i = 0; i < n; i++) R[i] = Number.isNaN(v[i]) ? r0 : v[i] * st.tube;
+  } else R.fill(r0);
+  return R;
+}
+function nozzleFrame() {
+  const P = st.P, n = st.n;
+  const tip = [P[3 * n - 3], P[3 * n - 2], P[3 * n - 1]];
+  let u = [0, 0, 1];
+  if (n > 1) {
+    const d = [tip[0] - P[3 * n - 6], tip[1] - P[3 * n - 5], tip[2] - P[3 * n - 4]], l = Math.hypot(...d);
+    if (l > 1e-9) u = d.map(x => x / l);
+  }
+  return {tip, u};
+}
+function nozzleModel() {
+  const {tip, u} = nozzleFrame();
+  const a = Math.abs(u[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+  let e1 = [a[1] * u[2] - a[2] * u[1], a[2] * u[0] - a[0] * u[2], a[0] * u[1] - a[1] * u[0]];
+  const l = Math.hypot(...e1); e1 = e1.map(x => x / l);
+  const e2 = [u[1] * e1[2] - u[2] * e1[1], u[2] * e1[0] - u[0] * e1[2], u[0] * e1[1] - u[1] * e1[0]];
+  return new Float32Array([...e1, 0, ...e2, 0, ...u, 0, ...tip, 1]);
+}
+
+// ------------------------------------------------------------------ frames and colour
+function setFrame(k, fromUser) {
+  const run = st.run;
+  st.k = k; $('slider').value = k;
+  if (fromUser) st.simT = run.meta.times[k];
+  st.P = positions(run, k); st.n = run.meta.counts[k];
+  buildTubes(st.P, radii(run, k, st.n), st.n);
+  if (st.follow) { const t = nozzleFrame().tip; cam.target = t.slice(); }
+  updateGrid(); updateWelds(); refreshValues(); updateReadout(); updatePick();
+  request();
+}
+function refreshValues() {
+  const run = st.run;
+  st.V = st.field ? fieldValues(run, st.field, st.k) : null;
+  if (st.V && st.auto) fitRangeToFrame();
+  uploadValues(st.V, st.n);
+}
+function fitRangeToFrame() {
+  let lo = Infinity, hi = -Infinity;
+  for (const v of st.V) if (!Number.isNaN(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  if (lo === Infinity) return;
+  if (hi - lo < 1e-12) hi = lo + 1e-6;
+  setRange(lo, hi);
+}
+function setRange(lo, hi) {
+  st.range = [lo, hi];
+  $('rmin').value = roundTo(lo, hi - lo); $('rmax').value = roundTo(hi, hi - lo);
+  drawLegend();
+}
+function fieldMeta(name) { return st.run.meta.fields.find(f => f.name === name); }
+function setField(name) {
+  st.field = name || null;
+  $('rangebox').hidden = !st.field;
+  if (st.field) {
+    const fd = fieldMeta(st.field);
+    st.map = DEFAULT_MAP[st.field] || 'viridis'; $('cmap').value = st.map;
+    setRange(fd.lo, fd.hi);
+  }
+  $('cmap').disabled = !st.field;
+  refreshValues(); updatePick(); request();
+}
+function drawLegend() {
+  if (!st.field) return;
+  const stops = MAPS[st.map][1];
+  $('ramp').style.background = `linear-gradient(to right, ${stops.join(',')})`;
+  const fd = fieldMeta(st.field), [lo, hi] = st.range, u = fd.unit ? ' ' + fd.unit : '';
+  $('t0').textContent = roundTo(lo, hi - lo) + u; $('t1').textContent = String(roundTo(0.5 * (lo + hi), hi - lo));
+  $('t2').textContent = roundTo(hi, hi - lo) + u;
+}
+function updateReadout() {
+  const m = st.run.meta, t = m.times[st.k];
+  const parts = [`t = ${fmt(t, 's')}`, `${st.n.toLocaleString()} vertices`];
+  if (st.run.welds) parts.push(`${st.run.welds[st.k].length / 2} welds`);
+  if (m.counts.length > 1) parts.push(`frame ${st.k + 1} of ${m.counts.length}`);
+  $('readout').textContent = parts.join(' · ');
+}
+
+// ------------------------------------------------------------------ bed grid, welds, pick marker
+function bbox(P, n) {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) { const v = P[3 * i + a]; if (v < lo[a]) lo[a] = v; if (v > hi[a]) hi[a] = v; }
+  return [lo, hi];
+}
+function updateGrid() {
+  const m = st.run.meta, [lo, hi] = bbox(st.P, st.n), r = m.radius_mm;
+  const size = Math.max(hi[0] - lo[0], hi[1] - lo[1], 40 * r);
+  const pad = Math.max(0.12 * size, 8 * r), step = niceStep((size + 2 * pad) / 14);
+  const t = m.times[st.k], z = m.bed_z_mm;
+  const ox = ((m.belt_mm_s[0] * t) % step + step) % step, oy = ((m.belt_mm_s[1] * t) % step + step) % step;
+  const x0 = Math.floor((lo[0] - pad) / step) * step, x1 = Math.ceil((hi[0] + pad) / step) * step;
+  const y0 = Math.floor((lo[1] - pad) / step) * step, y1 = Math.ceil((hi[1] + pad) / step) * step;
+  const L = [];
+  for (let x = x0 + ox; x <= x1; x += step) L.push(x, y0, z, x, y1, z);
+  for (let y = y0 + oy; y <= y1; y += step) L.push(x0, y, z, x1, y, z);
+  G.gridN = setLines(G.grid, new Float32Array(L));
+  G.bedN = setLines(G.bed, new Float32Array([x0, y0, z, x1, y0, z, x1, y1, z, x0, y0, z, x1, y1, z, x0, y1, z]));
+}
+function updateWelds() {
+  G.weldN = 0;
+  if (!st.run.welds) return;
+  const w = st.run.welds[st.k], P = st.P, n = st.n, pts = [];
+  for (let i = 0; i < w.length; i += 2) {
+    const a = w[i], b = w[i + 1];
+    if (a < n && b < n) pts.push(0.5 * (P[3 * a] + P[3 * b]), 0.5 * (P[3 * a + 1] + P[3 * b + 1]), 0.5 * (P[3 * a + 2] + P[3 * b + 2]));
+  }
+  G.weldN = setLines(G.weld, new Float32Array(pts));
+}
+
+// ------------------------------------------------------------------ camera
+function eye() {
+  const ce = Math.cos(cam.el);
+  return [cam.target[0] + cam.dist * ce * Math.cos(cam.az), cam.target[1] + cam.dist * ce * Math.sin(cam.az), cam.target[2] + cam.dist * Math.sin(cam.el)];
+}
+function fitBox(lo, hi) {
+  cam.target = [0, 1, 2].map(a => 0.5 * (lo[a] + hi[a]));
+  const rad = 0.5 * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1;
+  const aspect = canvas.clientWidth / Math.max(canvas.clientHeight, 1);
+  const half = Math.min(cam.fov / 2, Math.atan(Math.tan(cam.fov / 2) * aspect));
+  cam.dist = 1.08 * rad / Math.sin(half);
+}
+function fitAll() {
+  const [lo, hi] = bbox(st.P, st.n);
+  lo[2] = Math.min(lo[2], st.run.meta.bed_z_mm);
+  fitBox(lo, hi); request();
+}
+function fitNear() {
+  const m = st.run.meta, P = st.P, n = st.n, {tip} = nozzleFrame();
+  const D = Math.max(2 * (tip[2] - m.bed_z_mm), 60 * m.radius_mm);
+  const lo = [...tip], hi = [...tip];
+  for (let i = 0; i < n; i++) {
+    const x = P[3 * i], y = P[3 * i + 1], z = P[3 * i + 2];
+    if (Math.hypot(x - tip[0], y - tip[1], z - tip[2]) > D) continue;
+    lo[0] = Math.min(lo[0], x); lo[1] = Math.min(lo[1], y); lo[2] = Math.min(lo[2], z);
+    hi[0] = Math.max(hi[0], x); hi[1] = Math.max(hi[1], y); hi[2] = Math.max(hi[2], z);
+  }
+  lo[2] = Math.min(lo[2], m.bed_z_mm); hi[2] = Math.max(hi[2], tip[2] + 7 * m.radius_mm);
+  fitBox(lo, hi); request();
+}
+function preset(az, el) { cam.az = az; cam.el = el; request(); }
+
+// ------------------------------------------------------------------ drawing
+function request() { if (!frameQueued) { frameQueued = true; requestAnimationFrame(() => { frameQueued = false; draw(); }); } }
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2), w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+function draw() {
+  if (!st.run || !gl) return;
+  resize();
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(stageRGB[0], stageRGB[1], stageRGB[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const aspect = canvas.width / Math.max(canvas.height, 1);
+  const [lo, hi] = bbox(st.P, st.n), ext = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) + cam.dist;
+  proj = persp(cam.fov, aspect, Math.max(cam.dist * 0.01, 1e-4), cam.dist + 4 * ext);
+  view = lookAt(eye(), cam.target, [0, 0, 1]); mvp = mul(proj, view);
+  // bed and grid (no depth writes: the thread always draws over them)
+  gl.useProgram(flat.p); gl.uniformMatrix4fv(flat.u.uProj, false, proj); gl.uniformMatrix4fv(flat.u.uView, false, view);
+  gl.uniform1i(flat.u.uShape, 0); gl.uniform1f(flat.u.uSize, 1);
+  if (st.show.grid) {
+    gl.enable(gl.BLEND); gl.depthMask(false);
+    gl.uniform4f(flat.u.uColor, 0.9, 0.96, 0.78, 0.05); gl.bindVertexArray(G.bedV); gl.drawArrays(gl.TRIANGLES, 0, G.bedN);
+    gl.uniform4f(flat.u.uColor, 0.9, 0.96, 0.78, 0.17); gl.bindVertexArray(G.gridV); gl.drawArrays(gl.LINES, 0, G.gridN);
+    gl.depthMask(true); gl.disable(gl.BLEND);
+  }
+  // thread
+  gl.useProgram(mesh.p);
+  gl.uniformMatrix4fv(mesh.u.uProj, false, proj); gl.uniformMatrix4fv(mesh.u.uView, false, view); gl.uniformMatrix4fv(mesh.u.uModel, false, IDENT);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, mapTex); gl.uniform1i(mesh.u.uMap, 0);
+  gl.uniform1f(mesh.u.uRow, (MAP_KEYS.indexOf(st.map) + 0.5) / MAP_KEYS.length);
+  gl.uniform2f(mesh.u.uRange, st.range[0], st.range[1]);
+  gl.uniform1i(mesh.u.uMode, st.field ? 0 : 1);
+  gl.uniform3f(mesh.u.uSolid, 0.9, 0.96, 0.78); gl.uniform3f(mesh.u.uNone, 0.55, 0.58, 0.57);
+  if (st.n > 1) { gl.bindVertexArray(G.tube); gl.drawElements(gl.TRIANGLES, (st.n - 1) * G.S * 6, gl.UNSIGNED_INT, 0); }
+  if (st.show.nozzle && st.n > 1) {
+    gl.uniformMatrix4fv(mesh.u.uModel, false, nozzleModel()); gl.uniform1i(mesh.u.uMode, 1);
+    gl.uniform3f(mesh.u.uSolid, 0.79, 0.63, 0.29);
+    gl.bindVertexArray(G.noz); gl.drawElements(gl.TRIANGLES, G.nidxCount, gl.UNSIGNED_SHORT, 0);
+  }
+  // welds and the picked vertex
+  gl.useProgram(flat.p);
+  if (st.show.welds && G.weldN) {
+    gl.uniform1i(flat.u.uShape, 1); gl.uniform1f(flat.u.uSize, 6 * Math.min(window.devicePixelRatio || 1, 2));
+    gl.uniform4f(flat.u.uColor, 1.0, 0.435, 0.35, 1.0); gl.bindVertexArray(G.weldV); gl.drawArrays(gl.POINTS, 0, G.weldN);
+  }
+  if (st.pick >= 0 && st.pick < st.n) {
+    const p = st.pick;
+    setLines(G.mark, new Float32Array([st.P[3 * p], st.P[3 * p + 1], st.P[3 * p + 2]]));
+    gl.disable(gl.DEPTH_TEST); gl.uniform1i(flat.u.uShape, 2);
+    gl.uniform1f(flat.u.uSize, 22 * Math.min(window.devicePixelRatio || 1, 2));
+    gl.uniform4f(flat.u.uColor, 1.0, 0.435, 0.35, 1.0); gl.bindVertexArray(G.markV); gl.drawArrays(gl.POINTS, 0, 1);
+    gl.enable(gl.DEPTH_TEST);
+  }
+  gl.bindVertexArray(null);
+}
+
+// ------------------------------------------------------------------ picking
+function pickAt(cx, cy) {
+  const w = canvas.clientWidth, h = canvas.clientHeight, m = mvp, P = st.P;
+  const rpx = st.run.meta.radius_mm * st.tube / (2 * cam.dist * Math.tan(cam.fov / 2)) * h;
+  const thr = Math.max(8, rpx + 3), hits = [];
+  let front = Infinity;
+  for (let i = 0; i < st.n; i++) {
+    const x = P[3 * i], y = P[3 * i + 1], z = P[3 * i + 2];
+    const cw = m[3] * x + m[7] * y + m[11] * z + m[15];  // depth along the view axis
+    if (cw <= 0) continue;
+    const sx = ((m[0] * x + m[4] * y + m[8] * z + m[12]) / cw * 0.5 + 0.5) * w;
+    const sy = (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / cw * 0.5) * h;
+    const d = Math.hypot(sx - cx, sy - cy);
+    if (d > thr) continue;
+    hits.push([i, d, cw]); front = Math.min(front, cw);
+  }
+  // the front-most strand under the cursor, then the vertex on it nearest the cursor
+  const tol = 2.5 * st.run.meta.radius_mm * st.tube;
+  let best = -1, bd = Infinity;
+  for (const [i, d, cw] of hits) if (cw <= front + tol && d < bd) { bd = d; best = i; }
+  return best;
+}
+function updatePick() {
+  const i = st.pick, body = $('pick-body');
+  const has = i >= 0 && st.run && i < st.n;
+  $('pick-table').hidden = !has; $('pick-empty').hidden = has;
+  if (!has) { if (i >= 0) { $('pick-empty').hidden = false; $('pick-empty').textContent = `Vertex ${i} does not exist in this frame.`; } return; }
+  const rows = [['Vertex', `${i} of ${st.n}`], ['Position (mm)', [0, 1, 2].map(a => st.P[3 * i + a].toFixed(2)).join(', ')]];
+  const t = st.run.meta.times[st.k];
+  for (const fd of st.run.meta.fields) {
+    const v = fieldValues(st.run, fd.name, st.k)[i];
+    rows.push([fd.label, fmt(v, fd.unit)]);
+    if (fd.name === 'birth' && !Number.isNaN(v)) rows.push(['Age', fmt(t - v, 's')]);
+  }
+  if (st.run.welds) {
+    const w = st.run.welds[st.k], partners = [];
+    for (let j = 0; j < w.length; j += 2) { if (w[j] === i) partners.push(w[j + 1]); else if (w[j + 1] === i) partners.push(w[j]); }
+    rows.push(['Welded to', partners.length ? partners.join(', ') : 'none']);
+  }
+  body.replaceChildren(...rows.map(([a, b]) => {
+    const tr = document.createElement('tr'), ta = document.createElement('td'), tb = document.createElement('td');
+    ta.textContent = a; tb.textContent = b; tr.append(ta, tb); return tr;
+  }));
+}
+
+// ------------------------------------------------------------------ playback
+function frameAt(t) {
+  const ts = st.run.meta.times; let lo = 0, hi = ts.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (ts[mid] <= t) lo = mid; else hi = mid - 1; }
+  return lo;
+}
+function setPlaying(on) {
+  if (!st.run) { st.playing = false; return; }
+  const ts = st.run.meta.times;
+  if (on && ts.length < 2) on = false;
+  st.playing = on;
+  $('play').setAttribute('aria-label', on ? 'Pause' : 'Play');
+  $('play-icon').innerHTML = on ? '<path d="M4 3h4v14H4zM12 3h4v14h-4z"/>' : '<path d="M5 3l12 7-12 7z"/>';
+  if (on) {
+    if (st.k >= ts.length - 1) { st.simT = ts[0]; setFrame(0, false); }
+    st.wall = performance.now(); requestAnimationFrame(tick);
+  }
+}
+function tick(now) {
+  if (!st.playing) return;
+  const ts = st.run.meta.times, end = ts[ts.length - 1];
+  st.simT += (now - st.wall) / 1000 * st.speed; st.wall = now;
+  if (st.simT > end) {
+    if (st.loop) st.simT = ts[0]; else { st.simT = end; setFrame(ts.length - 1, false); setPlaying(false); return; }
+  }
+  const k = frameAt(st.simT);
+  if (k !== st.k) setFrame(k, false);
+  requestAnimationFrame(tick);
+}
+
+// ------------------------------------------------------------------ run switching and panel
+function fillInfo(meta) {
+  const box = $('info'), nodes = [];
+  const add = (k, v) => {
+    const d = document.createElement('div'), a = document.createElement('span'), b = document.createElement('span');
+    a.textContent = k;
+    b.textContent = typeof v === 'number' ? (Number.isInteger(v) ? String(v) : (+v.toPrecision(6)).toString())
+      : Array.isArray(v) ? v.map(x => typeof x === 'number' ? +x.toPrecision(4) : x).join(', ')
+      : v === null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    d.append(a, b); nodes.push(d);
+  };
+  for (const [sec, val] of Object.entries(meta.info || {})) {
+    const h = document.createElement('h3'); h.textContent = sec; nodes.push(h);
+    if (val && typeof val === 'object' && !Array.isArray(val)) for (const [k, v] of Object.entries(val)) add(k, v); else add(sec, val);
+  }
+  add('frames shown', `${meta.counts.length} of ${meta.frames_total}`);
+  box.replaceChildren(...nodes);
+  const notes = meta.notes || [];
+  $('notebox').hidden = !notes.length;
+  $('notes').replaceChildren(...notes.map(t => { const p = document.createElement('p'); p.className = 'note'; p.textContent = t; return p; }));
+}
+async function loadEntry(entry) {
+  if (st.cache.has(entry.id)) return st.cache.get(entry.id);
+  let payload = entry.payload;
+  if (!payload) {
+    const res = await fetch(entry.file);
+    if (!res.ok) throw new Error(`Could not load ${entry.file} (${res.status}).`);
+    const total = +res.headers.get('Content-Length') || entry.bytes || 0, reader = res.body.getReader(), chunks = [];
+    let got = 0;
+    for (;;) {
+      const {done, value} = await reader.read(); if (done) break;
+      chunks.push(value); got += value.length;
+      showMsg(`Loading run data… ${(got / 1e6).toFixed(1)}${total ? ' of ' + (total / 1e6).toFixed(1) : ''} MB`);
+    }
+    const all = new Uint8Array(got); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+    payload = JSON.parse(new TextDecoder().decode(all));
+  }
+  showMsg('Inflating run data…');
+  const run = await decodeRun(payload);
+  st.cache.set(entry.id, run);
+  return run;
+}
+async function selectRun(id) {
+  const entry = st.runs.find(r => r.id === id) || st.runs[0];
+  setPlaying(false);
+  showMsg('Loading run data…');
+  const run = await loadEntry(entry);
+  st.run = run; st.pick = -1;
+  const m = run.meta;
+  $('title').textContent = m.title || m.name; $('sub').textContent = m.subtitle || '';
+  $('run').value = entry.id;
+  allocTubes(run.nmax); buildNozzle(m.radius_mm);
+  const fsel = $('field');
+  fsel.replaceChildren(...m.fields.map(f => new Option(f.unit ? `${f.label} (${f.unit})` : f.label, f.name)), new Option('Single colour', ''));
+  const first = ['T', 'birth', 'arc'].find(n => m.fields.some(f => f.name === n)) || '';
+  fsel.value = first;
+  $('weldrow').hidden = !run.welds;
+  $('slider').max = m.counts.length - 1;
+  const span = m.times[m.times.length - 1] - m.times[0];
+  st.speed = SPEEDS.reduce((a, b) => Math.abs(Math.log(b * 15 / Math.max(span, 1e-9))) < Math.abs(Math.log(a * 15 / Math.max(span, 1e-9))) ? b : a);
+  $('speed').value = String(st.speed);
+  $('play').disabled = $('slider').disabled = m.counts.length < 2;
+  fillInfo(m);
+  st.field = first || null;
+  st.k = m.counts.length - 1; st.simT = m.times[st.k];
+  st.P = positions(run, st.k); st.n = m.counts[st.k];
+  fitNear(); preset(-0.97, 0.45);
+  setField(first);
+  setFrame(st.k, true);
+  showMsg('');
+}
+
+// ------------------------------------------------------------------ events
+function go(id) { if (id === st.want) return; st.want = id; selectRun(id).catch(fail); }
+function bind() {
+  $('slider').addEventListener('input', e => { setPlaying(false); setFrame(+e.target.value, true); });
+  $('play').addEventListener('click', () => setPlaying(!st.playing));
+  $('speed').replaceChildren(...SPEEDS.map(s => new Option(s + '×', String(s))));
+  $('speed').addEventListener('change', e => { st.speed = +e.target.value; });
+  $('loop').addEventListener('change', e => { st.loop = e.target.checked; });
+  $('field').addEventListener('change', e => setField(e.target.value));
+  $('cmap').replaceChildren(...MAP_KEYS.map(k => new Option(MAPS[k][0], k)));
+  $('cmap').addEventListener('change', e => { st.map = e.target.value; drawLegend(); request(); });
+  const onRange = () => { const a = parseFloat($('rmin').value), b = parseFloat($('rmax').value); if (Number.isFinite(a) && Number.isFinite(b) && b > a) { st.range = [a, b]; drawLegend(); request(); } };
+  $('rmin').addEventListener('change', onRange); $('rmax').addEventListener('change', onRange);
+  $('rreset').addEventListener('click', () => { st.auto = false; $('rauto').checked = false; const fd = fieldMeta(st.field); setRange(fd.lo, fd.hi); request(); });
+  $('rauto').addEventListener('change', e => { st.auto = e.target.checked; if (st.auto && st.V) fitRangeToFrame(); request(); });
+  $('welds').addEventListener('change', e => { st.show.welds = e.target.checked; request(); });
+  $('nozzle').addEventListener('change', e => { st.show.nozzle = e.target.checked; request(); });
+  $('grid').addEventListener('change', e => { st.show.grid = e.target.checked; request(); });
+  $('follow').addEventListener('change', e => { st.follow = e.target.checked; if (st.follow) setFrame(st.k, false); });
+  $('tube').addEventListener('change', e => { st.tube = +e.target.value; setFrame(st.k, false); });
+  $('run').addEventListener('change', e => { go(e.target.value); location.hash = e.target.value; });
+  window.addEventListener('hashchange', () => { const id = location.hash.slice(1); if (st.runs.some(r => r.id === id)) go(id); });
+  $('v-fit').addEventListener('click', fitAll); $('v-near').addEventListener('click', fitNear);
+  $('v-iso').addEventListener('click', () => preset(-0.97, 0.45)); $('v-top').addEventListener('click', () => preset(-Math.PI / 2, Math.PI / 2 - 1e-3));
+  $('v-front').addEventListener('click', () => preset(-Math.PI / 2, 0.02)); $('v-side').addEventListener('click', () => preset(0, 0.02));
+  // pointer: rotate, pan, pinch, click to pick
+  const ptrs = new Map(); let down = null, pinch = null;
+  const pan = (dx, dy) => {
+    const e = eye(), f = [cam.target[0] - e[0], cam.target[1] - e[1], cam.target[2] - e[2]], fl = Math.hypot(...f);
+    const fx = f[0] / fl, fy = f[1] / fl, fz = f[2] / fl;
+    let rx = fy, ry = -fx, rz = 0; const rl = Math.hypot(rx, ry) || 1; rx /= rl; ry /= rl;
+    const ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+    const s = 2 * cam.dist * Math.tan(cam.fov / 2) / Math.max(canvas.clientHeight, 1);
+    cam.target[0] += (-dx * rx + dy * ux) * s; cam.target[1] += (-dx * ry + dy * uy) * s; cam.target[2] += (-dx * rz + dy * uz) * s;
+  };
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.offsetX, e.offsetY]);
+    if (ptrs.size === 1) down = {x: e.offsetX, y: e.offsetY, t: performance.now(), moved: 0, pan: e.button !== 0 || e.shiftKey};
+    if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch = {d: Math.hypot(a[0] - b[0], a[1] - b[1]), m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]}; }
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!ptrs.has(e.pointerId)) return;
+    const [px, py] = ptrs.get(e.pointerId), dx = e.offsetX - px, dy = e.offsetY - py;
+    ptrs.set(e.pointerId, [e.offsetX, e.offsetY]);
+    if (ptrs.size === 2 && pinch) {
+      const [a, b] = [...ptrs.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]), m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      if (d > 0 && pinch.d > 0) cam.dist *= pinch.d / d;
+      pan(m[0] - pinch.m[0], m[1] - pinch.m[1]); pinch = {d, m}; if (down) down.moved = 99; request(); return;
+    }
+    if (!down) return;
+    down.moved += Math.abs(dx) + Math.abs(dy);
+    if (down.pan) pan(dx, dy);
+    else { cam.az -= dx * 0.008; cam.el = Math.max(-Math.PI / 2 + 1e-3, Math.min(Math.PI / 2 - 1e-3, cam.el + dy * 0.008)); }
+    request();
+  });
+  const up = e => {
+    if (!ptrs.has(e.pointerId)) return;
+    ptrs.delete(e.pointerId);
+    if (ptrs.size < 2) pinch = null;
+    if (ptrs.size === 0 && down) {
+      if (down.moved < 5 && performance.now() - down.t < 600 && st.run) { st.pick = pickAt(e.offsetX, e.offsetY); updatePick(); request(); }
+      down = null;
+    }
+  };
+  canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const k = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+    cam.dist *= Math.exp(e.deltaY * k * 0.0012); request();
+  }, {passive: false});
+  canvas.addEventListener('dblclick', e => {
+    const i = pickAt(e.offsetX, e.offsetY);
+    if (i >= 0) { cam.target = [st.P[3 * i], st.P[3 * i + 1], st.P[3 * i + 2]]; st.pick = i; updatePick(); request(); }
+  });
+  document.addEventListener('keydown', e => {
+    const tag = (e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button' || !st.run) return;
+    const last = st.run.meta.counts.length - 1;
+    if (e.key === ' ') { e.preventDefault(); setPlaying(!st.playing); }
+    else if (e.key === 'ArrowRight') { setPlaying(false); setFrame(Math.min(st.k + 1, last), true); }
+    else if (e.key === 'ArrowLeft') { setPlaying(false); setFrame(Math.max(st.k - 1, 0), true); }
+    else if (e.key === 'Home') { setPlaying(false); setFrame(0, true); }
+    else if (e.key === 'End') { setPlaying(false); setFrame(last, true); }
+  });
+  const ro = new ResizeObserver(() => request()); ro.observe($('stage'));
+  const themeChange = () => { stageRGB = cssRgb($('stage')); request(); };
+  const mo = new MutationObserver(themeChange); mo.observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', themeChange);
+  // Save image: a plain download when the page is opened as a file; inside a host frame (the claude.ai artifact
+  // viewer) only through its downloads capability, and the button stays hidden if that is unavailable
+  let framed = true; try { framed = window.self !== window.top; } catch (err) { framed = true; }
+  let downloads = null;
+  $('savebox').hidden = framed;
+  if (framed && window.claude && typeof window.claude.use === 'function') {
+    window.claude.use('downloads').then(d => { downloads = d; $('savebox').hidden = !d; }).catch(() => {});
+  }
+  $('save').addEventListener('click', () => {
+    draw();
+    const name = `${st.run.meta.id}_t${st.run.meta.times[st.k].toFixed(3)}s.png`;
+    canvas.toBlob(b => {
+      if (!b) return;
+      if (downloads) {
+        downloads.save({filename: name, data: b}).catch(err => {
+          const code = err && err.code;
+          if (code === 'declined') return;
+          if (code === 'rate_limited') { $('save').textContent = 'Try again in a moment'; setTimeout(() => { $('save').textContent = 'Save image'; }, 3000); return; }
+          $('savebox').hidden = true;
+        });
+        return;
+      }
+      const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    });
+  });
+}
+
+function fail(err) {
+  console.error(err);
+  showMsg(String(err && err.message || err), true);
+  document.body.dataset.status = 'error: ' + String(err && err.message || err);
+}
+
+async function main() {
+  if (!gl) throw new Error('This browser has no WebGL2, which the viewer needs to draw the thread.');
+  if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot inflate the run data (no DecompressionStream); use a current Chrome, Edge, Firefox or Safari.');
+  initGL(); bind();
+  stageRGB = cssRgb($('stage'));
+  for (const el of document.querySelectorAll('script.vtp2-run')) {
+    const payload = JSON.parse(el.textContent);
+    st.runs.push({id: payload.meta.id, title: payload.meta.title || payload.meta.name, payload});
+  }
+  const idx = $('vtp2-index');
+  if (idx) for (const e of JSON.parse(idx.textContent)) st.runs.push({id: e.id, title: e.title || e.id, file: e.file, bytes: e.bytes});
+  if (!st.runs.length) throw new Error('No run data in this page. Make one with: python -m vtp2.viewer RUN.h5');
+  $('runbox').hidden = st.runs.length < 2;
+  $('run').replaceChildren(...st.runs.map(r => new Option(r.title, r.id)));
+  const want = location.hash.slice(1);
+  st.want = st.runs.some(r => r.id === want) ? want : st.runs[0].id;
+  await selectRun(st.want);
+  // console handle, e.g. vtp2.setFrame(10, true); vtp2.st.pick = 42; vtp2.positions(vtp2.st.run, 10)
+  window.vtp2 = {st, cam, setFrame, setField, setPlaying, pickAt, positions, fieldValues, fitAll, fitNear, draw,
+                 project: i => { draw(); const m = mvp, P = st.P, x = P[3 * i], y = P[3 * i + 1], z = P[3 * i + 2], w = m[3] * x + m[7] * y + m[11] * z + m[15];
+                   return [((m[0] * x + m[4] * y + m[8] * z + m[12]) / w * 0.5 + 0.5) * canvas.clientWidth, (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * 0.5) * canvas.clientHeight]; }};
+  document.body.dataset.status = 'ready';
+}
+main().catch(fail);
+}
+</script>
+</body>
+</html>

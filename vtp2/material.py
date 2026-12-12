@@ -1,0 +1,106 @@
+"""Material cards: a measured, temperature-dependent multi-mode Maxwell model with solidification.
+
+A card is a YAML file. Every parameter carries a value and a source (instrument, sample, date, fit),
+so each number in a simulation traces to a measurement. Cards marked status: placeholder hold
+order-of-magnitude values only and must not be used for validation.
+
+Rod modes built from a card: one Maxwell mode per Prony term (E_k = 3 G_k for stretch and bending,
+G_k for twist, lambda_k(T) = a_T(T) lambda_k) plus one solid mode (lambda = inf) whose modulus grows
+with the solid fraction chi. Solid fraction also multiplies the relaxation times by exp(beta * chi),
+so solid thread stops flowing.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from .thermal import Nakamura, ThermalProps, arrhenius_shift, wlf_shift
+
+
+def _v(entry):
+    return entry["value"] if isinstance(entry, dict) else entry
+
+
+@dataclass
+class MaterialCard:
+    name: str
+    status: str
+    density: float
+    cp: float
+    k: float
+    emissivity: float
+    surface_tension: float
+    prony_G: np.ndarray        # (K,) Pa
+    prony_lambda: np.ndarray   # (K,) s at T_ref
+    shift: dict
+    G_solid: float             # Pa, solid shear modulus reached at chi = 1
+    chi_relax_beta: float
+    nakamura: Nakamura | None
+    tack_temperature: float
+    weld_temperature: float
+    friction: float
+    raw: dict
+
+    @classmethod
+    def load(cls, path):
+        d = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        prony = d["viscoelastic"]["prony"]
+        nk = d.get("solidification", {}).get("nakamura")
+        return cls(
+            name=d["name"], status=d.get("status", "measured"),
+            density=float(_v(d["density"])), cp=float(_v(d["heat_capacity"])),
+            k=float(_v(d["thermal_conductivity"])), emissivity=float(_v(d["emissivity"])),
+            surface_tension=float(_v(d["surface_tension"])),
+            prony_G=np.array([float(_v(m["G"])) for m in prony]),
+            prony_lambda=np.array([float(_v(m["lambda"])) for m in prony]),
+            shift={k_: (_v(v) if k_ != "type" else v) for k_, v in d["viscoelastic"]["shift"].items()},
+            G_solid=float(_v(d["solidification"]["G_solid"])),
+            chi_relax_beta=float(_v(d["solidification"].get("chi_relax_beta", 10.0))),
+            nakamura=None if nk is None else Nakamura(
+                n=float(_v(nk["n"])), K_max=float(_v(nk["K_max"])), T_max=float(_v(nk["T_max"])),
+                D=float(_v(nk["D"])), latent_heat=float(_v(d["solidification"]["latent_heat"]))),
+            tack_temperature=float(_v(d["contact"]["tack_temperature"])),
+            weld_temperature=float(_v(d["contact"]["weld_temperature"])),
+            friction=float(_v(d["contact"]["friction"])),
+            raw=d,
+        )
+
+    @property
+    def zero_shear_viscosity(self):
+        return float(np.sum(self.prony_G * self.prony_lambda))
+
+    def shift_factor(self, T):
+        s = self.shift
+        if s["type"].upper() == "WLF":
+            return wlf_shift(T, float(s["C1"]), float(s["C2"]), float(s["T_ref"]))
+        if s["type"].lower() == "arrhenius":
+            return arrhenius_shift(T, float(s["Ea"]), float(s["T_ref"]))
+        raise ValueError(f"unknown shift type {s['type']}")
+
+    # ---------------------------------------------------------------- rod construction and coupling
+
+    def rod_moduli(self):
+        """Per-mode (E, G, lambda_ref): Prony modes then the solid mode."""
+        G = np.concatenate([self.prony_G, [self.G_solid]])
+        lam = np.concatenate([self.prony_lambda, [np.inf]])
+        return 3.0 * G, G, lam
+
+    def thermal_props(self, **kw):
+        return ThermalProps(density=self.density, cp=self.cp, k=self.k, emissivity=self.emissivity,
+                            nakamura=self.nakamura, **kw)
+
+    def apply(self, rod, T_vertex, chi_vertex):
+        """Set the rod's per-element relaxation times and solid-mode modulus from T and chi at vertices."""
+        K = self.prony_lambda.size
+        Te = 0.5 * (T_vertex[:-1] + T_vertex[1:])
+        ce = 0.5 * (chi_vertex[:-1] + chi_vertex[1:])
+        Tb = T_vertex[1:-1]
+        cb = chi_vertex[1:-1]
+        for T_, c_, relax, mod in ((Te, ce, rod.relax_s, rod.mod_s), (Tb, cb, rod.relax_b, rod.mod_b)):
+            a = self.shift_factor(T_) * np.exp(self.chi_relax_beta * c_)
+            relax[:, :K] = a[:, None] * self.prony_lambda[None, :]
+            relax[:, K] = np.inf
+            mod[:, K] = c_
