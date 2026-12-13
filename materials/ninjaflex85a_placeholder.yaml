@@ -36,7 +36,7 @@ solidification:
   nakamura:
     n: {value: 2.0, source: placeholder}
     K_max: {value: 2.0, units: 1/s, source: placeholder}
-    T_max: {value: 393.15, units: K, source: placeholder}
+    T_max: {value: 418.15, units: K, source: "placeholder: 145 C, where hard domains re-form on cooling at 20 K/min in a ~30 wt% hard-segment MDI/BD/PTHF TPU (Stribeck et al. 2019); faster strand cooling should push it lower"}
     D: {value: 40.0, units: K, source: placeholder}
 
 contact:

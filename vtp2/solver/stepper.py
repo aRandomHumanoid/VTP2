@@ -3,6 +3,11 @@
 Phi(q) = sum_i m_i |x_i - x_tilde_i|^2 / (2 h^2) + E_elastic(q) + kappa_s B_self(x) + plane barrier + friction,
 with x_tilde = x_n + h v_n + h^2 g (backward Euler; gravity enters through x_tilde).
 Every line-search iterate is intersection free: the step is first cut to the collision-free fraction.
+
+Prescribed degrees of freedom (the thread clamped at the nozzle) are normally set to their targets before the
+solve. When that jump would collide (the moving nozzle sweeping the clamped thread, or a collider attached to
+it, into another strand), the step instead starts from where they are and pulls them to their targets with a
+stiff penalty, so the collision-aware line search moves them and pushes the obstacle aside.
 """
 from __future__ import annotations
 
@@ -30,6 +35,8 @@ class StepInfo:
     projected_fallbacks: int = 0
     stalled: bool = False
     stall_probe: dict | None = None
+    soft_prescribed: bool = False      # the prescribed jump would collide: targets reached through a penalty
+    prescribed_residual: float = 0.0   # largest distance left between a softly prescribed dof and its target
     seconds: float = 0.0
     phase_seconds: dict = field(default_factory=dict)
 
@@ -54,8 +61,10 @@ class Stepper:
         self._prev_plane_gap = None
         self._had_contact = False
         self.kappa_max = 1e12
-        self.extras = list(extras) if extras else []  # objects with energy(x) and gradient_hessian(x)
+        self.extras = list(extras) if extras else []  # energy(x), gradient_hessian(x), optional step_size(x0, x1)
         self.history = []
+        self._soft = None          # (dofs, targets, stiffness) of prescribed dofs reached through a penalty
+        self.soft_stiffness_factor = 1e3  # penalty stiffness / largest diagonal entry of the Hessian
 
     # ---------------------------------------------------------------- potential
 
@@ -73,7 +82,24 @@ class Stepper:
             e += self.plane.energy(x, self._r_plane)
         for ex in self.extras:
             e += ex.energy(x)
+        if self._soft is not None:
+            dofs, targets, k = self._soft
+            e += 0.5 * k * float(np.sum((q[dofs] - targets) ** 2))
         return e
+
+    def _collision_alpha(self, x0, x1, r):
+        """Largest collision-free fraction of the move x0 -> x1 over thread contact, the bed and the extras."""
+        alpha = 1.0
+        sc = self.self_contact
+        if sc is not None:
+            sc.build_candidates(x0, x1)
+            alpha = min(alpha, sc.step_size(x0, x1))
+        if self.plane is not None:
+            alpha = min(alpha, self.plane.step_size(x0, x1, r))
+        for ex in self.extras:
+            if hasattr(ex, "step_size"):
+                alpha = min(alpha, ex.step_size(x0, x1))
+        return alpha
 
     def _grad_hess(self, q, x_tilde, m, timers, psd=True):
         rod = self.rod
@@ -103,6 +129,12 @@ class Stepper:
             ge, He = ex.gradient_hessian(x)
             g[: 3 * n] += ge
             H = H + _pad(He, nd)
+        if self._soft is not None:
+            dofs, targets, k = self._soft
+            g[dofs] += k * (q[dofs] - targets)
+            dk = np.zeros(nd)
+            dk[dofs] = k
+            H = H + sp.diags(dk)
         return g, H.tocsr(), contacts
 
     def _balance_kappa(self, q, x_tilde, m):
@@ -204,9 +236,7 @@ class Stepper:
         x_tilde = x_n + self.h * rod.v + self.h**2 * self.gravity[None, :]
         q = rod.q()
         free = np.ones(rod.ndof, dtype=bool)
-        if prescribed_dofs is not None and len(prescribed_dofs):
-            q[prescribed_dofs] = prescribed_values
-            free[prescribed_dofs] = False
+        self._soft = None
         tol_x = self.tol_x if self.tol_x is not None else 1e-6 * float(np.min(rod.ebar))
         r = rod.vertex_radius() if rod.contact_radius is None else np.broadcast_to(
             np.asarray(rod.contact_radius, dtype=float), (rod.n,)).copy()
@@ -217,6 +247,33 @@ class Stepper:
             self.plane.begin_step(x_n, r, self.h)
         self._r_plane = r
         sc = self.self_contact
+        if prescribed_dofs is not None and len(prescribed_dofs):
+            pd = np.asarray(prescribed_dofs, dtype=int)
+            pv = np.asarray(prescribed_values, dtype=float)
+            q_jump = q.copy()
+            q_jump[pd] = pv
+            x0, x1 = rod.split(q)[0], rod.split(q_jump)[0]
+            admissible = self._collision_alpha(x0, x1, r) >= 1.0
+            if admissible:
+                if sc is not None:
+                    sc.build_candidates(x1)
+                admissible = bool(np.isfinite(self.total_energy(q_jump, x_tilde, m)))
+            if admissible:
+                q = q_jump
+                free[pd] = False
+            else:
+                # the jump would collide: keep the rotation dofs prescribed (they move no vertex) and reach the
+                # position targets through a penalty, starting from the admissible current state
+                pos = pd < 3 * rod.n
+                q[pd[~pos]] = pv[~pos]
+                free[pd[~pos]] = False
+                self._soft = (pd[pos], pv[pos], 0.0)
+                if sc is not None:
+                    sc.build_candidates(rod.split(q)[0])
+                _, H0, _ = self._grad_hess(q, x_tilde, m, timers, psd=True)
+                k_bc = self.soft_stiffness_factor * float(np.max(H0.diagonal()[: 3 * rod.n]))
+                self._soft = (pd[pos], pv[pos], k_bc)
+                info.soft_prescribed = True
         if self.predictor:
             # start Newton from x_n + h v_n where that path is intersection free (backtracking otherwise)
             n = rod.n
@@ -224,12 +281,7 @@ class Stepper:
             qp[: 3 * n] = (x_n + self.h * rod.v).ravel()
             qp[~free] = q[~free]
             xa, xb = rod.split(q)[0], rod.split(qp)[0]
-            beta = 1.0
-            if sc is not None:
-                sc.build_candidates(xa, xb)
-                beta = min(beta, sc.step_size(xa, xb))
-            if self.plane is not None:
-                beta = min(beta, self.plane.step_size(xa, xb, r))
+            beta = self._collision_alpha(xa, xb, r)
             q_try = q + 0.9 * beta * (qp - q) if beta < 1.0 else qp
             if sc is not None:
                 sc.build_candidates(rod.split(q_try)[0])
@@ -272,13 +324,8 @@ class Stepper:
             p[free] = p_f
             x0 = rod.split(q)[0]
             x1 = rod.split(q + p)[0]
-            alpha = 1.0
             t0 = time.perf_counter()
-            if sc is not None:
-                sc.build_candidates(x0, x1)
-                alpha = min(alpha, sc.step_size(x0, x1))
-            if self.plane is not None:
-                alpha = min(alpha, self.plane.step_size(x0, x1, r))
+            alpha = self._collision_alpha(x0, x1, r)
             timers["ccd"] = timers.get("ccd", 0.0) + time.perf_counter() - t0
             # always re-evaluate: the candidate set was just rebuilt for this sweep, and a value cached from
             # the previous sweep can differ by more than the predicted decrease
@@ -330,6 +377,10 @@ class Stepper:
             if np.max(np.abs(p[is_pos])) < tol_x and np.max(np.abs(p[~is_pos]), initial=0.0) < self.tol_theta:
                 info.converged = True
                 break
+        if self._soft is not None:
+            dofs, targets, _ = self._soft
+            info.prescribed_residual = float(np.max(np.abs(q[dofs] - targets))) if len(dofs) else 0.0
+            self._soft = None
         rod.commit(q, self.h)
         info.seconds = time.perf_counter() - t_start
         self.history.append(info)

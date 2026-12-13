@@ -12,8 +12,11 @@ Refinement must therefore not split an edge whose midpoint lies inside another s
   for g < dhat. Gradients and Hessians come from JAX (exact), Hessians projected to PSD per pair.
 * CCD: conservative advancement on the same pairs (the idea of additive CCD): distance cannot drop faster
   than the pair's relative displacement bound, so advancing by (1 - s) * gap / bound is always safe.
-* Pairs within `exclude` vertices along the same thread are never in contact (the rod's own bending and
-  stretching handle them).
+* Pairs closer than exclude_length along the same thread, measured on the current curve, are never in contact
+  (the rod's own bending and stretching handle them). The default, pi/2 thickness + 2 edges, is a U-turn whose
+  legs just touch plus two edges. Pairs within a further thickness of arc join only once separated, since on a
+  folded-back hairpin the legs touch right at the boundary. Counting vertices instead
+  would span less than a thickness on compressed thread, and insertion at the nozzle would shift the count.
 
 The barrier and the CCD see exactly the same pairs, so they can never disagree.
 """
@@ -78,6 +81,8 @@ class TubeContact:
         self.shrink = 0.1          # CCD lets a gap close to this fraction of itself per step
         self.candidates = None     # (m, 3) int: vertex, segment start, segment end
         self.exclude_count = 1
+        self.inactive_tail = 0     # the last vertices (and segments among them) left out of contact, e.g. the
+                                   # clamped edge at the nozzle when the nozzle collider stands in for it
         self._n = 0
         self._thread = None
 
@@ -93,6 +98,7 @@ class TubeContact:
             edge_len = float(np.median(np.linalg.norm(np.diff(x_rest, axis=0)[same], axis=1)))
         self.edge_len = edge_len
         arc = self.exclude_arc if self.exclude_arc is not None else math.pi * 0.5 * self.thickness + 2 * edge_len
+        self.exclude_length = arc  # thread closer than this along the (current) curve is never in contact
         self.exclude_count = max(1, int(math.ceil(arc / edge_len)))
         self.candidates = None
 
@@ -107,11 +113,15 @@ class TubeContact:
         seg_max = float(np.max(np.linalg.norm(np.diff(x0, axis=0), axis=1))) if n > 1 else 0.0
         reach = self.thickness + self.dhat + 2.0 * disp + seg_max
         pairs = cKDTree(x0).query_pairs(reach, output_type="ndarray")
-        k = self.exclude_count
         if pairs.size == 0:
             self.candidates = np.zeros((0, 3), dtype=int)
             return self.candidates
         i, j = pairs[:, 0], pairs[:, 1]
+        # neighbours along the thread are excluded by arc length on the current curve, not by vertex count: on
+        # compressed thread a fixed count spans less than a thickness, and insertion would shift it
+        seg_len = np.where(self._seg_ok[:-1], np.linalg.norm(np.diff(x0, axis=0), axis=1), 0.0)
+        S = np.concatenate([[0.0], np.cumsum(seg_len)])
+        L = self.exclude_length
         cands = []
         # vertex i against the segments that start or end at j, and vertex j against those at i
         for v, w in ((i, j), (j, i)):
@@ -120,9 +130,28 @@ class TubeContact:
                 vv, ss = v[ok], s[ok]
                 ok2 = self._seg_ok[ss]
                 vv, ss = vv[ok2], ss[ok2]
-                far = (np.minimum(np.abs(vv - ss), np.abs(vv - ss - 1)) > k) | (self._thread[vv] != self._thread[ss])
+                far = (np.minimum(np.abs(S[vv] - S[ss]), np.abs(S[vv] - S[ss + 1])) > L) \
+                    & (np.minimum(np.abs(vv - ss), np.abs(vv - ss - 1)) > 1)
+                far |= self._thread[vv] != self._thread[ss]
                 cands.append(np.stack([vv[far], ss[far], ss[far] + 1], axis=1))
         c = np.unique(np.concatenate(cands), axis=0) if cands else np.zeros((0, 3), dtype=int)
+        if self.inactive_tail and len(c):
+            first = n - self.inactive_tail
+            c = c[(c[:, 0] < first) & (c[:, 1] < first)]
+        if len(c):
+            # pairs just past the exclusion length (within a thickness of arc) join only once separated: on a
+            # hairpin the legs touch right at the boundary, and while excluded they may overlap slightly; as
+            # stretching moves the pair across the boundary it would otherwise enter already inside the barrier.
+            # Once in, the barrier keeps it separated, so it stays in.
+            v, sg = c[:, 0], c[:, 1]
+            arc = np.minimum(np.abs(S[v] - S[sg]), np.abs(S[v] - S[sg + 1]))
+            probation = (self._thread[v] == self._thread[sg]) & (arc <= L + self.thickness)
+            if np.any(probation):
+                idx = np.nonzero(probation)[0]
+                g = self.distances(x0, c[idx]) - self.thickness
+                keep = np.ones(len(c), dtype=bool)
+                keep[idx[g <= 10.0 * self.gap_floor * self.dhat]] = False  # clear of the energy's floor
+                c = c[keep]
         self.candidates = c
         return c
 

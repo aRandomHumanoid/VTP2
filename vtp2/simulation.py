@@ -23,7 +23,7 @@ import h5py
 import numpy as np
 
 from . import thermal as thermal_mod
-from .contact import PlaneContact, TubeContact as SelfContact
+from .contact import NozzleCollider, PlaneContact, TubeContact as SelfContact
 from .material import MaterialCard
 from .nozzle import NozzleFeeder
 from .solver import Stepper
@@ -50,6 +50,14 @@ class VTPConfig:
     h_contact: float = 2000.0          # W/m^2/K, weld and bed contact conductance (placeholder)
     weld_attach_stiffness: float | None = None  # N/m a weld has from first contact; None: carry the weight
                                                 # of 20 radii of thread within half the barrier range
+    nozzle_collider: bool = True       # the nozzle tip (flat face and cone) keeps deposited thread out
+    nozzle_tip_radius: float = 5e-4    # m, flat face at the exit (placeholder: about 1 mm across for a 0.4 mm nozzle)
+    nozzle_cone_half_angle_deg: float = 45.0  # cone half-angle from the axis (placeholder; measure the nozzle)
+    nozzle_body_radius: float = 3e-3   # m, where the cone meets the nozzle body
+    nozzle_dhat_over_radius: float = 0.08     # nozzle barrier range / thread radius
+    nozzle_exempt_over_radius: float = 2.8    # extrudate within this arc length of the exit is exempt; straight
+                                              # extrudate must clear the stub (stub + 2 r + dhat) and the length
+                                              # must fit inside thread contact's exclusion window
     k_adh: float = 0.0                 # tack well stiffness (N/m); 0 disables tack
     d_adh_over_radius: float = 0.05
     save_every: float = 0.01           # s, decimated history (100 Hz)
@@ -91,8 +99,25 @@ class VTPSimulation:
         self.plane = PlaneContact(z0=0.0, dhat=self.dhat, kappa=weight / self.dhat, mu=cfg.mu_bed, eps_v=1e-3)
         self.plane.k_adh = cfg.k_adh
         self.plane.d_adh = cfg.d_adh_over_radius * r0
+        extras = [self.welds]
+        self.collider = None
+        if cfg.nozzle_collider:
+            dhat_n = cfg.nozzle_dhat_over_radius * r0
+            exempt = cfg.nozzle_exempt_over_radius * r0
+            window = self.sc.exclude_length  # thread contact ignores thread closer than this along it
+            stub = 2.0 * self.h0                       # the clamped edge's longest length below the exit
+            if not (stub + 2.0 * r0 + dhat_n < exempt <= window - stub):
+                raise ValueError(f"nozzle exempt length {exempt:.3g} m must exceed the clamped edge's reach "
+                                 f"{stub + 2.0 * r0 + dhat_n:.3g} m and fit in the contact exclusion window "
+                                 f"{window - stub:.3g} m")
+            # the clamped edge leaves thread contact; the collider's stub keeps older thread a thickness from it
+            self.collider = NozzleCollider(cfg.nozzle_tip_radius, math.radians(cfg.nozzle_cone_half_angle_deg),
+                                           cfg.nozzle_body_radius, radius=r0, dhat=dhat_n, kappa=weight / dhat_n,
+                                           exempt_length=exempt, axis=nozzle.direction(0.0), stub_length=stub)
+            self.sc.inactive_tail = 2
+            extras.append(self.collider)
         self.stepper = Stepper(self.rod, h=cfg.dt, self_contact=self.sc, plane=self.plane,
-                               tol_x=cfg.newton_tol * self.h0, extras=[self.welds])
+                               tol_x=cfg.newton_tol * self.h0, extras=extras)
         self.t = 0.0
         self.birth = np.zeros(self.rod.n)
         self.frames = []
@@ -184,6 +209,8 @@ class VTPSimulation:
                 keep = ~np.isin(sd, dofs)
                 dofs = np.concatenate([dofs, sd[keep]])
                 vals = np.concatenate([vals, sv[keep]])
+        if self.collider is not None:
+            self.collider.begin_step(rod.x, axis=self.nozzle.direction(self.t + h))
         info = self.stepper.step(dofs, vals)
         self.feeder.after_step(h)
         self.t += h
@@ -242,6 +269,8 @@ class VTPSimulation:
         return dict(sim_time=self.t, wall_seconds=wall, vertices=self.rod.n, welds=len(self.welds),
                     newton_mean=float(np.mean([h_.iterations for h_ in hist])) if hist else 0.0,
                     unconverged=int(sum(not h_.converged for h_ in hist)),
+                    soft_prescribed_steps=int(sum(h_.soft_prescribed for h_ in hist)),
+                    prescribed_residual_max=float(max((h_.prescribed_residual for h_ in hist), default=0.0)),
                     material_status=self.card.status)
 
     def manifest(self):
