@@ -56,8 +56,7 @@ class VTPConfig:
     nozzle_body_radius: float = 3e-3   # m, where the cone meets the nozzle body
     nozzle_dhat_over_radius: float = 0.08     # nozzle barrier range / thread radius
     nozzle_exempt_over_radius: float = 2.8    # extrudate within this arc length of the exit is exempt; straight
-                                              # extrudate must clear the stub (stub + 2 r + dhat) and the length
-                                              # must fit inside thread contact's exclusion window
+                                              # extrudate must clear the stub (stub + 2 r + dhat)
     k_adh: float = 0.0                 # tack well stiffness (N/m); 0 disables tack
     d_adh_over_radius: float = 0.05
     save_every: float = 0.01           # s, decimated history (100 Hz)
@@ -104,12 +103,10 @@ class VTPSimulation:
         if cfg.nozzle_collider:
             dhat_n = cfg.nozzle_dhat_over_radius * r0
             exempt = cfg.nozzle_exempt_over_radius * r0
-            window = self.sc.exclude_length  # thread contact ignores thread closer than this along it
             stub = 2.0 * self.h0                       # the clamped edge's longest length below the exit
-            if not (stub + 2.0 * r0 + dhat_n < exempt <= window - stub):
+            if not exempt > stub + 2.0 * r0 + dhat_n:
                 raise ValueError(f"nozzle exempt length {exempt:.3g} m must exceed the clamped edge's reach "
-                                 f"{stub + 2.0 * r0 + dhat_n:.3g} m and fit in the contact exclusion window "
-                                 f"{window - stub:.3g} m")
+                                 f"{stub + 2.0 * r0 + dhat_n:.3g} m, or straight extrudate starts inside the stub")
             # the clamped edge leaves thread contact; the collider's stub keeps older thread a thickness from it
             self.collider = NozzleCollider(cfg.nozzle_tip_radius, math.radians(cfg.nozzle_cone_half_angle_deg),
                                            cfg.nozzle_body_radius, radius=r0, dhat=dhat_n, kappa=weight / dhat_n,
@@ -271,6 +268,8 @@ class VTPSimulation:
                     unconverged=int(sum(not h_.converged for h_ in hist)),
                     soft_prescribed_steps=int(sum(h_.soft_prescribed for h_ in hist)),
                     prescribed_residual_max=float(max((h_.prescribed_residual for h_ in hist), default=0.0)),
+                    tolerated_overlaps_max=int(max((h_.tolerated_overlaps for h_ in hist), default=0)),
+                    steps_with_tolerated_overlaps=int(sum(h_.tolerated_overlaps > 0 for h_ in hist)),
                     material_status=self.card.status)
 
     def manifest(self):

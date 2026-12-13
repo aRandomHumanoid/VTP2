@@ -60,13 +60,13 @@ def test_ccd_never_lets_a_gap_close():
         tc.build_candidates(x0, x1)
         a = tc.step_size(x0, x1)
         xa = x0 + a * (x1 - x0)
-        # every candidate pair keeps at least shrink * its starting gap
-        g0 = tc.distances(x0) - THICK
-        ga = tc.distances(xa) - THICK
+        # every candidate pair keeps at least shrink * its starting gap (same-thread pairs: to their chord)
+        g0 = tc.gaps(x0)
+        ga = tc.gaps(xa)
         assert np.all(ga >= tc.shrink * g0 - 1e-15)
-        # and a brute-force check along the path finds no pair below thickness
+        # and a brute-force check along the path finds no pair below its required distance
         for s in np.linspace(0, a, 25):
-            assert np.all(tc.distances(x0 + s * (x1 - x0)) > THICK)
+            assert np.all(tc.gaps(x0 + s * (x1 - x0)) > 0)
 
 
 def crossing_edges(z):
@@ -104,3 +104,74 @@ def test_step_from_interpenetrating_state_raises_instead_of_freezing():
     st = Stepper(rod, h=1e-3, self_contact=tc, tol_x=1e-3 * h)
     with pytest.raises(InfeasibleStepError, match="thread gap"):
         st.step()
+
+
+def _arc_thread(radius, degrees, h=0.02e-3):
+    """One thread along a planar circular arc of the given radius and angle."""
+    L = radius * np.radians(degrees)
+    t = np.linspace(0.0, L / radius, int(round(L / h)) + 1)
+    return np.stack([radius * np.cos(t), radius * np.sin(t), np.zeros_like(t)], axis=1)
+
+
+def _single(x):
+    tc = TubeContact(THICK, DHAT, kappa=1.0)
+    tc.set_topology(x)
+    tc.begin_step(x)
+    tc.build_candidates(x)
+    return tc
+
+
+def test_chord_rises_smoothly_to_the_thickness():
+    x = _arc_thread(2 * R, 200)
+    tc = _single(x)
+    L = np.linspace(0.0, 2 * tc.half_turn, 41)
+    chord = np.where(L < tc.half_turn, 2 * R * np.sin(L / (2 * R)), THICK)
+    assert np.all(np.diff(chord) >= -1e-15) and chord[-1] == THICK
+    assert 2 * R * np.sin(tc.half_turn / (2 * R)) == pytest.approx(THICK)  # continuous at the half-turn
+
+
+def test_straight_thread_never_touches_itself():
+    n = 81
+    x = np.stack([np.arange(n) * 0.02e-3, np.zeros(n), np.zeros(n)], axis=1)
+    tc = _single(x)
+    assert len(tc.candidates) > 0                     # pairs beyond the neighbour length are checked...
+    assert np.all(tc.gaps(x) >= 10 * DHAT * 0.99)     # ...and a straight thread clears its chord easily
+    assert tc.energy(x) == 0.0
+
+
+def test_a_coil_may_bend_to_radius_r_but_not_come_back_through_itself():
+    ok = _arc_thread(1.2 * R, 240)                    # ends 2.4 r sin(120 deg) = 2.08 r apart: clear
+    tc = _single(ok)
+    assert np.isfinite(tc.energy(ok)) and tc.min_gap(ok) > 0 and tc.tolerated == 0
+    # winding the same thread on to 300 degrees would bring its ends 1.2 r apart: the move is stopped short
+    L = 1.2 * R * np.radians(240)
+    t = np.linspace(0.0, np.radians(300), len(ok))
+    wound = np.stack([1.2 * R * np.cos(t), 1.2 * R * np.sin(t), np.zeros_like(t)], axis=1)
+    wound *= L / (1.2 * R * np.radians(300))         # same length: a smaller, tighter coil
+    tc.build_candidates(ok, wound)
+    a = tc.step_size(ok, wound)
+    assert a < 1.0
+    assert np.all(tc.gaps(ok + a * (wound - ok)) > 0)
+
+
+def test_an_existing_self_overlap_is_tolerated_and_counted():
+    bad = _arc_thread(1.2 * R, 300)                   # ends 1.2 r apart, beyond a half-turn along the thread
+    tc = _single(bad)
+    assert tc.tolerated > 0                           # held back until it separates, not admitted inside
+    assert np.isfinite(tc.energy(bad)) and np.all(tc.gaps(bad) > 0)
+
+
+def test_a_bend_cannot_be_tightened_below_the_thread_radius():
+    x0 = _arc_thread(1.05 * R, 150)
+    tc = _single(x0)
+    assert np.isfinite(tc.energy(x0))
+    # the same arc length wound onto radius 0.8 r: a bend tighter than the tube allows
+    L = 1.05 * R * np.radians(150)
+    t = np.linspace(0.0, L / (0.8 * R), len(x0))
+    x1 = np.stack([0.8 * R * np.cos(t), 0.8 * R * np.sin(t), np.zeros_like(t)], axis=1)
+    x1 += x0[0] - x1[0]
+    tc.build_candidates(x0, x1)
+    a = tc.step_size(x0, x1)
+    assert a < 1.0
+    xa = x0 + a * (x1 - x0)
+    assert np.all(tc.gaps(xa) > 0)

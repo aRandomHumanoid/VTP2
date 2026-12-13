@@ -37,6 +37,7 @@ class StepInfo:
     stall_probe: dict | None = None
     soft_prescribed: bool = False      # the prescribed jump would collide: targets reached through a penalty
     prescribed_residual: float = 0.0   # largest distance left between a softly prescribed dof and its target
+    tolerated_overlaps: int = 0        # pre-existing overlaps the contact models held back this step
     seconds: float = 0.0
     phase_seconds: dict = field(default_factory=dict)
 
@@ -197,7 +198,7 @@ class Stepper:
         bad = [k for k, v in parts.items() if not np.isfinite(v)]
         msg = f"the step starts at an inadmissible state ({', '.join(bad) or 'total energy'} not finite)"
         if "thread contact" in bad and len(sc.candidates):
-            d = sc.distances(x) - sc.thickness
+            d = sc.gaps(x) if hasattr(sc, "gaps") else sc.distances(x) - sc.thickness
             i = int(np.argmin(d))
             v, a, b = (int(c) for c in sc.candidates[i])
             msg += f"; thread gap {d[i]:.3e} m between vertex {v} and segment ({a}, {b})"
@@ -247,6 +248,8 @@ class Stepper:
             self.plane.begin_step(x_n, r, self.h)
         self._r_plane = r
         sc = self.self_contact
+        if sc is not None and hasattr(sc, "begin_step"):
+            sc.begin_step(x_n)  # freeze what the contact model measures along the threads for this step
         if prescribed_dofs is not None and len(prescribed_dofs):
             pd = np.asarray(prescribed_dofs, dtype=int)
             pv = np.asarray(prescribed_values, dtype=float)
@@ -377,6 +380,8 @@ class Stepper:
             if np.max(np.abs(p[is_pos])) < tol_x and np.max(np.abs(p[~is_pos]), initial=0.0) < self.tol_theta:
                 info.converged = True
                 break
+        info.tolerated_overlaps = int(getattr(sc, "tolerated", 0) or 0) + sum(
+            int(getattr(ex, "tolerated", 0) or 0) for ex in self.extras)
         if self._soft is not None:
             dofs, targets, _ = self._soft
             info.prescribed_residual = float(np.max(np.abs(q[dofs] - targets))) if len(dofs) else 0.0

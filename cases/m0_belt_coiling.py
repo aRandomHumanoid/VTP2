@@ -91,15 +91,16 @@ def run(p: BeltParams, out: Path | None = None, verbose=True):
         if k % every == 0:
             frames.append(rod.x.copy())
             times.append(t)
-            min_sep = min(min_sep, sc.min_distance(rod.x))
+            min_sep = min(min_sep, sc.min_separation_ratio(rod.x))
             if verbose and k % (every * 20) == 0:
                 its = np.mean([h.iterations for h in st.history[-every * 20:]])
                 print(f"t={t:6.2f} s  steps/s={k / (time.perf_counter() - t0):6.1f}  "
-                      f"newton={its:4.1f}  contacts={info.contacts}  min_sep/2r={min_sep / (2 * p.radius):.4f}",
+                      f"newton={its:4.1f}  contacts={info.contacts}  min_sep/required={min_sep:.4f}",
                       flush=True)
     wall = time.perf_counter() - t0
     stats = profile_summary(st.history)
-    stats.update(wall_seconds=wall, min_separation_over_thickness=min_sep / (2 * p.radius))
+    # distance / required distance (the thickness, or the chord for same-thread pairs within a half-turn)
+    stats.update(wall_seconds=wall, min_separation_over_required=min_sep)
     pattern = analyze(rod.x, p)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)

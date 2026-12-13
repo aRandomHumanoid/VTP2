@@ -9,8 +9,10 @@ the height above the exit plane and rho the distance from the axis, for y = x - 
 
 a flat face of radius R_tip at the exit, a cone of half-angle beta, and the nozzle body of radius R_body above
 it, joined (as the smaller of the two distances) with an optional stub below the face: the clamped thread at
-the exit, a capsule of radius r_stub = the thread radius around the axis from the exit to L_stub = the clamped
-edge's longest length, so its distance minus r is exactly thread contact's gap to that edge. With the stub the clamped edge can leave thread-thread contact
+the exit, a capsule around the axis from the exit to L_stub = the clamped edge's longest length. Its radius is
+chosen so that its gap is exactly thread contact's gap to that edge: the chord 2 r sin(L / 2 r) minus r for
+thread an arc length L < pi r from the exit (the same thread may bend that tightly), the thread radius r
+beyond. With the stub the clamped edge can leave thread-thread contact
 (TubeContact.inactive_tail) without leaving a hole: older thread is kept a full thread thickness from it.
 A vertex at gap g = sdf - r (r the thread's contact radius) adds IPC's log barrier kappa * b(g, dhat).
 
@@ -48,7 +50,8 @@ class NozzleCollider:
         self.r_stub = float(radius if stub_radius is None else stub_radius) if self.L_stub > 0 else 0.0
         self.shrink = 0.1
         self.n_exempt = 1          # the anchor itself, at least
-        self.skip = np.zeros(0, dtype=int)  # vertices just past the exempt length that are not yet clear of the tip
+        self.skip = np.zeros(0, dtype=int)  # vertices not yet clear of the tip, held back this step
+        self._arc_exit = None      # arc length from the exit per vertex, frozen for the step
         self.set_axis(axis)
 
     def set_axis(self, axis):
@@ -57,20 +60,34 @@ class NozzleCollider:
 
     def begin_step(self, x, axis=None):
         """Fix this step's exempt extrudate (the last vertices within exempt_length of arc from the exit), and
-        hold back thread just past it (within a thread thickness of arc) until it is clear of the tip: extrudate
-        coiling tightly under the nozzle can reach the exempt length while touching the stub, and joining then
-        would start the step inside the barrier. Once in, the barrier keeps it clear, so it stays in."""
+        hold back any vertex not clear of the tip: extrudate coiling tightly under the nozzle can leave the exempt
+        length already touching the stub, and joining then would start the step inside the barrier. Held-back
+        vertices are counted (`tolerated`); once in, the barrier keeps a vertex clear, so it stays in."""
         if axis is not None:
             self.set_axis(axis)
         seg = np.linalg.norm(np.diff(x[::-1], axis=0), axis=1)  # edge lengths from the anchor backwards
         arc = np.concatenate([[0.0], np.cumsum(seg)])[::-1]      # arc from the exit, per vertex
+        self._arc_exit = arc
         self.n_exempt = int(max(3, np.count_nonzero(arc <= self.exempt_length)))
         self.skip = np.zeros(0, dtype=int)
         m = max(x.shape[0] - self.n_exempt, 0)
-        band = np.nonzero(arc[:m] <= self.exempt_length + 2.0 * self.radius)[0]
-        if band.size:
-            g = self.gaps(x)[band]
-            self.skip = band[g <= 1e-3 * self.dhat]
+        if m:
+            g = self.gaps(x)
+            self.skip = np.nonzero(g <= 1e-3 * self.dhat)[0]
+
+    @property
+    def tolerated(self):
+        return int(self.skip.size)
+
+    def _stub_radius(self, ids, n):
+        """Per-vertex stub radius: chord(L) - r within a half-turn of the exit along the thread, else r_stub."""
+        rs = np.full(ids.size, self.r_stub)
+        if self.L_stub <= 0 or self._arc_exit is None or self._arc_exit.shape[0] != n:
+            return rs
+        L = self._arc_exit[ids]
+        bent = L < math.pi * self.radius
+        rs[bent] = np.maximum(2.0 * self.radius * np.sin(L[bent] / (2.0 * self.radius)) - self.radius, 0.0)
+        return rs
 
     def _ids(self, n):
         ids = np.arange(max(n - self.n_exempt, 0))
@@ -86,8 +103,9 @@ class NozzleCollider:
         radial = y - yd[:, None] * self.d[None, :]
         return ids, y, -yd, radial, np.linalg.norm(radial, axis=1)
 
-    def _sdf(self, rho, a):
-        """Signed distance to the tip's (rho, a) profile and the outward unit normal (n_rho, n_a)."""
+    def _sdf(self, rho, a, rs=None):
+        """Signed distance to the tip's (rho, a) profile and the outward unit normal (n_rho, n_a); rs: stub
+        radius per point (default r_stub)."""
         q = np.stack([rho, a], axis=1)
         best = np.full(rho.shape, np.inf)
         cp = np.zeros_like(q)
@@ -116,7 +134,7 @@ class NozzleCollider:
         if self.L_stub > 0:  # capsule around the axis from the exit down to L_stub
             da = a - np.clip(a, -self.L_stub, 0.0)
             dist = np.hypot(rho, da)
-            sd_s = dist - self.r_stub
+            sd_s = dist - (self.r_stub if rs is None else rs)
             ns = np.stack([rho, da], axis=1) / np.maximum(dist, 1e-300)[:, None]
             use = sd_s < sd
             sd = np.where(use, sd_s, sd)
@@ -128,13 +146,13 @@ class NozzleCollider:
         ids, _, a, _, rho = self._local(x)
         if ids.size == 0:
             return np.zeros(0)
-        return self._sdf(rho, a)[0] - self.radius
+        return self._sdf(rho, a, self._stub_radius(ids, x.shape[0]))[0] - self.radius
 
     def _gaps_normals(self, x):
         ids, _, a, radial, rho = self._local(x)
         if ids.size == 0:
             return ids, np.zeros(0), np.zeros((0, 3))
-        sd, n_rho, n_a = self._sdf(rho, a)
+        sd, n_rho, n_a = self._sdf(rho, a, self._stub_radius(ids, x.shape[0]))
         e_rho = radial / np.maximum(rho, 1e-300)[:, None]
         grad = n_rho[:, None] * e_rho - n_a[:, None] * self.d[None, :]  # d sdf / d x_vertex
         return ids, sd - self.radius, grad
@@ -176,6 +194,7 @@ class NozzleCollider:
         if ids.size == 0:
             return 1.0
         g0 = self.gaps(x0)
+        rs = self._stub_radius(ids, x0.shape[0])
         rel = (x1[ids] - x0[ids]) - (x1[-1] - x0[-1])[None, :]
         bound = np.linalg.norm(rel, axis=1)
         moving = (bound > 0) & (g0 - bound < self.dhat + self.shrink * np.abs(g0))  # can come near this step
@@ -196,7 +215,7 @@ class NozzleCollider:
             y = pv - pa
             yd = y @ self.d
             rho = np.linalg.norm(y - yd[:, None] * self.d[None, :], axis=1)
-            g = self._sdf(rho, -yd)[0] - self.radius
+            g = self._sdf(rho, -yd, rs[ia])[0] - self.radius
             room = g - target[active]
             step = (1.0 - self.shrink) * room / bound[ia]
             done = (room <= 0) | (ta + step >= 1.0) | (step < 1e-9)
