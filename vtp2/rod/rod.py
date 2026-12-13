@@ -375,12 +375,15 @@ class Rod:
                 i += 1
         return count
 
-    def refine(self, max_edge, keep_last=2):
-        """Split every edge longer than max_edge (except the last `keep_last` edges at the nozzle)."""
+    def refine(self, max_edge, keep_last=2, can_split=None):
+        """Split every edge longer than max_edge (except the last `keep_last` edges at the nozzle).
+
+        can_split: optional callable (x, j) -> bool, e.g. TubeContact.can_split, that vetoes a split whose new
+        vertex would start inside another strand's contact range."""
         count = 0
         j = 0
         while j < self.n - 1 - keep_last:
-            if np.linalg.norm(self.x[j + 1] - self.x[j]) > max_edge:
+            if np.linalg.norm(self.x[j + 1] - self.x[j]) > max_edge and (can_split is None or can_split(self.x, j)):
                 self.split_edge(j)
                 count += 1
             else:

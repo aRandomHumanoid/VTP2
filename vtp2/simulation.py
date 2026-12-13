@@ -104,7 +104,9 @@ class VTPSimulation:
         count, j = 0, 0
         lim = self.cfg.max_edge_factor * self.h0
         while j < rod.n - 3:
-            if np.linalg.norm(rod.x[j + 1] - rod.x[j]) > lim:
+            # a split must not put the new vertex inside another strand (vertex-segment contact cannot see
+            # crossing edge interiors, so the overlap would surface as an inadmissible start of the next step)
+            if np.linalg.norm(rod.x[j + 1] - rod.x[j]) > lim and self.sc.can_split(rod.x, j):
                 rod.split_edge(j)
                 self.thermal.split_edge(j)
                 self.welds.remap_split(j)

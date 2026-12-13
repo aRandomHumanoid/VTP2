@@ -67,3 +67,40 @@ def test_ccd_never_lets_a_gap_close():
         # and a brute-force check along the path finds no pair below thickness
         for s in np.linspace(0, a, 25):
             assert np.all(tc.distances(x0 + s * (x1 - x0)) > THICK)
+
+
+def crossing_edges(z):
+    """Two one-edge threads crossing at right angles, centrelines z apart at the crossing."""
+    L = 0.4e-3
+    x = np.array([[-L, 0.0, 0.0], [L, 0.0, 0.0], [0.0, -L, z], [0.0, L, z]])
+    tc = TubeContact(THICK, DHAT, kappa=1.0)
+    tc.set_topology(x, thread_id=np.array([0, 0, 1, 1]), edge_len=2 * L)
+    return x, tc
+
+
+def test_split_vetoed_where_edge_interiors_cross_inside_thickness():
+    """Vertex-segment pairs miss crossing edge interiors: every vertex is clear, yet the midpoints overlap."""
+    x, tc = crossing_edges(THICK - 0.2 * DHAT)
+    tc.build_candidates(x)
+    assert tc.min_gap(x) > DHAT                       # no vertex sees the overlap
+    assert tc.clearance(x, 0.5 * (x[0] + x[1]), 0) < 0  # the midpoint is inside the other thread
+    assert not tc.can_split(x, 0)
+    x, tc = crossing_edges(THICK + 2 * DHAT)
+    assert tc.can_split(x, 0)
+
+
+def test_step_from_interpenetrating_state_raises_instead_of_freezing():
+    """A step that starts with strands inside each other has no admissible point: it must say so, not
+    return a zero-length step reported as converged."""
+    from vtp2.rod import Rod
+    from vtp2.solver.stepper import InfeasibleStepError, Stepper
+    h = 0.05e-3
+    a = np.stack([np.arange(10) * h, np.zeros(10), np.full(10, 1e-3)], axis=1)
+    b = a[::-1] + np.array([0.0, 0.0, 0.9 * THICK])     # second leg 10% inside the first
+    x = np.concatenate([a, b])
+    rod = Rod(x, radius=R, density=1000.0, E=1e6, G=1e6 / 3, natural="initial")
+    tc = TubeContact(THICK, DHAT, kappa=1.0)
+    tc.set_topology(x, thread_id=np.repeat([0, 1], 10), edge_len=h)
+    st = Stepper(rod, h=1e-3, self_contact=tc, tol_x=1e-3 * h)
+    with pytest.raises(InfeasibleStepError, match="thread gap"):
+        st.step()

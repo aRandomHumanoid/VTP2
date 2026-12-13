@@ -9,7 +9,7 @@ The thread is a discrete viscoelastic rod (Discrete Elastic Rods family) with ba
 ```
 python -m venv .venv
 .venv/Scripts/python -m pip install -e .[test]      # numpy, scipy, jax[cpu], ipctk, h5py, pyyaml, pytest
-.venv/Scripts/python -m pytest -q                    # 69 tests, about 35 s
+.venv/Scripts/python -m pytest -q                    # 71 tests, about 35 s
 ```
 
 ## Viewing runs
@@ -69,13 +69,14 @@ Every result computed with the placeholder material card is a code exercise, not
 - VTP2 therefore uses its own vertex-segment contact for thick threads (`contact/tube.py`), deterministic, with barrier and CCD on the same pairs.
 - Projected-Newton directions stall at buckling (compressed rods); trying the true Hessian first cut Newton iterations from 11 to 3 per step in belt coiling. A velocity predictor cut them from 8.6 to 1.9 in the coupled VTP step.
 - Klipper batch mode cannot sense endstops, so homing runs full length; replays are aligned on a known position.
+- Vertex-segment contact cannot see two edge interiors that cross closer than the thickness (by up to L^2 / 8D: about 60 um for M1's 1 mm edges, three times dhat). In the M1 2 cm run, refinement split such an edge at 8.07 s and its new vertex started 1.1 um inside another strand. With the energy infinite, the solver's round-off test passed for any slope, so it reported zero-length steps as converged for 29 steps, until the prescribed nozzle vertex passed through the stalled one, the edge folded back 180 degrees and the bend Hessian went NaN (the crash at 8.12 s). Fixes: refinement skips edges whose midpoint would land in another strand's contact range (`TubeContact.can_split`, in `Rod.refine` and the VTP driver); a step that starts inadmissible raises `InfeasibleStepError` naming the pair; convergence is judged on the Newton direction, not on the collision-limited step.
 
 ## Runs so far (placeholder material where it applies)
 
 | Case | Result |
 | --- | --- |
 | M0 belt coiling, belt speed / feed speed 0 to 1.2, 30 s each | No unconverged steps; contact never below 1.004 thickness; 2.0 to 3.4 Newton iterations per step; 2 to 10 min per run. Coiling at 0 and 0.2 (static belt: 3.7 turns at radius 1.01 gravito-bending lengths), meandering at 0.4, loops at 0.6 and 0.8, straight from 1.0. One seed each; thresholds still to compare with Jawed et al. 2014 |
-| M1 viscous coiling, 2 cm | Runs cleanly until the coil pile reaches the nozzle (about 8 s at this flow); runs now stop at a third of the height, since the nozzle collider is not built. The 2/4/8 cm sweep (`runs/m1/sweep3.log`) failed in the 2 cm run at 8 s (329 vertices, 89 contacts): an exactly singular Newton matrix, then NaN in the PSD projection; not yet diagnosed |
+| M1 viscous coiling, 2, 4 and 8 cm, 12 s each | All three ran to 12 s (6000 steps each) with no unconverged steps; the earlier crash at 8.12 s is fixed (see the contact finding above). Newton iterations per step 4.2, 5.3 and 6.9; vertices 491, 933 and 1791; wall time 11, 20 and 53 min (`runs/m1/sweep4.log`). **No coiling frequency yet:** the logged values (0.28, 0.08 and 0.14 Hz) are not valid. The thread does not settle into one rotation direction, and from about 4 s the pile (3 to 7 mm) covers the 3 mm probe. Measured instead at 0.35 H, clear of the pile, over the last 7 s: the thread turns in half-second spells of up to 1 to 2 turns per second, either way but mostly clockwise, with stalls between; it gains only 1.0 to 1.8 net turns out of 4.6 to 9.6 turned in all (sampled at 5 Hz); and the crossing point wanders within about 3 mm of the axis (median 1 mm) instead of circling it. Charts: `runs/view/m1_rotation.html`; 3D: `runs/view/m1_heights.html`. Steady coiling is expected at these settings, so the cause needs finding before any comparison with Ribe / Brun. Runs still stop at a third of the height, since the nozzle collider is not built |
 | M3 Klipper-driven wiggle, 0.5 s | The real Klipper dump drives the coupled simulation end to end: 789 vertices, 6.1 Newton iterations per step, no unconverged steps |
 | M4 single line, V* = 0.3, H* = 3, 1 s | 605 vertices, 324 welds, 7.3 Newton iterations per step, one unconverged step |
 

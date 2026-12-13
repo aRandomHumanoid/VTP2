@@ -107,7 +107,7 @@ def run(p: ViscousParams, out: Path | None = None, verbose=True):
             sc.set_topology(rod.x, edge_len=h0)
         info = st.step(dofs, vals)
         feeder.after_step(p.dt)
-        refined = rod.refine(p.max_edge_factor * h0, keep_last=2)
+        refined = rod.refine(p.max_edge_factor * h0, keep_last=2, can_split=sc.can_split)
         refined += rod.coarsen(p.min_edge_factor * h0, keep_last=2, blocked=sc.near_contact(rod.x))
         if refined:
             sc.set_topology(rod.x, edge_len=h0)

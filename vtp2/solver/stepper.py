@@ -14,6 +14,12 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 
+class InfeasibleStepError(RuntimeError):
+    """The step starts where the incremental potential is not finite (strands or the bed interpenetrating, a
+    folded-back edge), so no admissible point exists. The cause is a change made between steps: remeshing,
+    insertion or prescribed motion. Raised instead of returning a frozen step reported as converged."""
+
+
 @dataclass
 class StepInfo:
     iterations: int = 0
@@ -144,6 +150,35 @@ class Stepper:
                 changed = True
         return changed
 
+    def _infeasibility_report(self, q):
+        rod = self.rod
+        x, _ = rod.split(q)
+        parts = {"elastic": rod.elastic(q, value_only=True)}
+        sc = self.self_contact
+        if sc is not None:
+            sc.build_candidates(x)
+            parts["thread contact"] = sc.energy(x)
+        if self.plane is not None:
+            parts["bed"] = self.plane.energy(x, self._r_plane)
+        for k, ex in enumerate(self.extras):
+            parts[f"{type(ex).__name__} {k}"] = ex.energy(x)
+        bad = [k for k, v in parts.items() if not np.isfinite(v)]
+        msg = f"the step starts at an inadmissible state ({', '.join(bad) or 'total energy'} not finite)"
+        if "thread contact" in bad and len(sc.candidates):
+            d = sc.distances(x) - sc.thickness
+            i = int(np.argmin(d))
+            v, a, b = (int(c) for c in sc.candidates[i])
+            msg += f"; thread gap {d[i]:.3e} m between vertex {v} and segment ({a}, {b})"
+        if "bed" in bad:
+            gaps = x[:, 2] - self.plane.z0 - self._r_plane
+            msg += f"; bed gap {gaps.min():.3e} m at vertex {int(np.argmin(gaps))}"
+        if "elastic" in bad and rod.n > 2:
+            e = np.diff(x, axis=0)
+            u = e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-300)
+            turn = np.degrees(np.arccos(np.clip(np.sum(u[:-1] * u[1:], axis=1), -1.0, 1.0)))
+            msg += f"; sharpest turn {turn.max():.1f} deg at vertex {int(np.argmax(turn)) + 1}"
+        return msg + ". It was created between steps (remeshing, insertion or prescribed motion)."
+
     def _solve(self, A, g, timers):
         t0 = time.perf_counter()
         try:
@@ -248,11 +283,15 @@ class Stepper:
             # always re-evaluate: the candidate set was just rebuilt for this sweep, and a value cached from
             # the previous sweep can differ by more than the predicted decrease
             e0 = self.total_energy(q, x_tilde, m)
+            if not np.isfinite(e0):
+                # accepted iterates always have finite energy, so this is the starting state: report it rather
+                # than let the round-off test below (true for any slope when e0 is infinite) freeze the step
+                raise InfeasibleStepError(self._infeasibility_report(q))
             slope = float(g @ p)
-            roundoff = abs(slope) < 1e-12 * max(abs(e0), 1e-300)
+            roundoff = alpha == 1.0 and abs(slope) < 1e-12 * max(abs(e0), 1e-300)
             if roundoff:
-                # the predicted decrease is below the round-off of the total energy: energy comparisons are
-                # noise now, so take the (collision-free) step and stop
+                # the predicted decrease is below the round-off of the total energy and the full step is
+                # admissible: energy comparisons are noise now, so take the step and stop
                 qt = q + alpha * p
                 et = self.total_energy(qt, x_tilde, m)
                 q, e_cur = qt, et
@@ -286,7 +325,9 @@ class Stepper:
                                                 for a in (1e-2, 1e-4, 1e-6, 1e-8)],
                                             e0_fresh=self.total_energy(q, x_tilde, m))
                 break
-            if np.max(np.abs(step[is_pos])) < tol_x and np.max(np.abs(step[~is_pos]), initial=0.0) < self.tol_theta:
+            # converged when the Newton direction itself is small: a step cut short by the collision-free bound
+            # is small without the iterate being near equilibrium
+            if np.max(np.abs(p[is_pos])) < tol_x and np.max(np.abs(p[~is_pos]), initial=0.0) < self.tol_theta:
                 info.converged = True
                 break
         rod.commit(q, self.h)

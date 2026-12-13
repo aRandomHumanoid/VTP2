@@ -2,9 +2,11 @@
 
 Threads are tubes whose radius is many times their edge length, so contact is resolved between each
 vertex and nearby segments of other parts of the thread (vertex-segment distances). Compared with
-segment-segment distances this loses at most h^2 / (8 D) of separation (under 1 um for 0.05 mm edges
-on a 0.5 mm thread), and it removes the two failure modes that IPC Toolkit's edge-edge pairs showed on
-stacked threads: parallel edge pairs mollified to zero force, and a non-repeatable improved set.
+segment-segment distances this loses at most L^2 / (8 D) of separation where two edge interiors cross
+(under 1 um for 0.05 mm edges on a 0.5 mm thread, but about 60 um for the 1 mm edges of the M1 coiling
+case, three times dhat), and it removes the two failure modes that IPC Toolkit's edge-edge pairs showed
+on stacked threads: parallel edge pairs mollified to zero force, and a non-repeatable improved set.
+Refinement must therefore not split an edge whose midpoint lies inside another strand (`can_split`).
 
 * Barrier: kappa * b(d - thickness) per vertex-segment pair, IPC's log barrier b(g) = -(g - dhat)^2 ln(g / dhat)
   for g < dhat. Gradients and Hessians come from JAX (exact), Hessians projected to PSD per pair.
@@ -123,6 +125,33 @@ class TubeContact:
         c = np.unique(np.concatenate(cands), axis=0) if cands else np.zeros((0, 3), dtype=int)
         self.candidates = c
         return c
+
+    def clearance(self, x, point, segment):
+        """Smallest gap (distance - thickness) from `point`, a point on `segment` (index of its first vertex),
+        to the segments outside that segment's exclusion window; inf when none is within reach.
+
+        Used before refinement: vertex-segment pairs do not see two segment interiors that cross closer than
+        the thickness (by up to L^2 / (8 D) for edges of length L), so a vertex inserted at an edge midpoint
+        can land inside another strand, and a step that starts there has no admissible point."""
+        n = x.shape[0]
+        thread = self._thread if (self._thread is not None and len(self._thread) == n) else np.zeros(n, dtype=int)
+        seg_max = float(np.max(np.linalg.norm(np.diff(x, axis=0), axis=1))) if n > 1 else 0.0
+        reach = self.thickness + self.dhat + seg_max
+        near = np.nonzero(np.linalg.norm(x - point, axis=1) < reach)[0]
+        s = np.unique(np.concatenate([near - 1, near]))
+        s = s[(s >= 0) & (s < n - 1)]
+        s = s[(thread[s] == thread[s + 1]) & ((np.abs(s - segment) > self.exclude_count) | (thread[s] != thread[segment]))]
+        if s.size == 0:
+            return math.inf
+        a, b = x[s], x[s + 1]
+        e = b - a
+        t = np.clip(np.sum((point - a) * e, axis=1) / np.maximum(np.sum(e * e, axis=1), 1e-300), 0.0, 1.0)
+        d = np.linalg.norm(point - (a + t[:, None] * e), axis=1)
+        return float(d.min() - self.thickness)
+
+    def can_split(self, x, j):
+        """Whether a vertex at the midpoint of edge j would start clear of the barrier range of other strands."""
+        return self.clearance(x, 0.5 * (x[j] + x[j + 1]), j) > self.dhat
 
     def _y(self, x, c):
         return np.concatenate([x[c[:, 0]], x[c[:, 1]], x[c[:, 2]]], axis=1)
