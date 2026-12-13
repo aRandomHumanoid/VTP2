@@ -40,9 +40,12 @@ class MaterialCard:
     chi_relax_beta: float
     nakamura: Nakamura | None
     tack_temperature: float
-    weld_temperature: float
+    weld_temperature: float    # K, interface temperature (mean of the two skins) at and above which strands weld
     friction: float
     raw: dict
+    tensile_strength: float = float("nan")  # Pa, bulk
+    heal_time_fraction: float = 1.0         # full healing at this fraction of the longest relaxation time
+    weld_strength_fraction: float = 0.6     # fraction of bulk strength a fully healed weld reaches
 
     @classmethod
     def load(cls, path):
@@ -66,11 +69,24 @@ class MaterialCard:
             weld_temperature=float(_v(d["contact"]["weld_temperature"])),
             friction=float(_v(d["contact"]["friction"])),
             raw=d,
+            tensile_strength=float(_v(d.get("tensile_strength", float("nan")))),
+            heal_time_fraction=float(_v(d["contact"].get("heal_time_fraction", 1.0))),
+            weld_strength_fraction=float(_v(d["contact"].get("weld_strength_fraction", 0.6))),
         )
 
     @property
     def zero_shear_viscosity(self):
         return float(np.sum(self.prony_G * self.prony_lambda))
+
+    @property
+    def weld_full_heal_time(self):
+        """Equivalent time at T_ref for a weld to heal fully: heal_time_fraction * longest relaxation time."""
+        return self.heal_time_fraction * float(np.max(self.prony_lambda))
+
+    @property
+    def weld_strength(self):
+        """Strength (Pa) of a fully healed weld: weld_strength_fraction * bulk tensile strength."""
+        return self.weld_strength_fraction * self.tensile_strength
 
     def shift_factor(self, T):
         s = self.shift

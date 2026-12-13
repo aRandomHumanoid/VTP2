@@ -351,11 +351,12 @@ class Rod:
         *_, ref = self.strains(self.q())
         self.ref_twist = ref
 
-    def coarsen(self, min_edge, keep_last=2, blocked=None):
+    def coarsen(self, min_edge, keep_last=2, blocked=None, on_merge=None):
         """Merge vertices bounding edges shorter than min_edge (never the nozzle end or the free tip).
 
         blocked: per-vertex mask of vertices that must not be merged (near a contact: replacing two edges
         by one chord cuts the corner and could push the thread inside another strand's thickness).
+        on_merge: optional callable (i) run after each merge_vertex(i), to remap per-vertex data.
         """
         count = 0
         i = 1
@@ -370,21 +371,26 @@ class Rod:
                 if blocked is not None:
                     del blocked[i]
                 self.merge_vertex(i)
+                if on_merge is not None:
+                    on_merge(i)
                 count += 1
             else:
                 i += 1
         return count
 
-    def refine(self, max_edge, keep_last=2, can_split=None):
+    def refine(self, max_edge, keep_last=2, can_split=None, on_split=None):
         """Split every edge longer than max_edge (except the last `keep_last` edges at the nozzle).
 
         can_split: optional callable (x, j) -> bool, e.g. TubeContact.can_split, that vetoes a split whose new
-        vertex would start inside another strand's contact range."""
+        vertex would start inside another strand's contact range. on_split: optional callable (j) run after
+        each split_edge(j), to remap per-vertex data."""
         count = 0
         j = 0
         while j < self.n - 1 - keep_last:
             if np.linalg.norm(self.x[j + 1] - self.x[j]) > max_edge and (can_split is None or can_split(self.x, j)):
                 self.split_edge(j)
+                if on_split is not None:
+                    on_split(j)
                 count += 1
             else:
                 j += 1

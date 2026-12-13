@@ -3,7 +3,8 @@
 Order within a step (staggered coupling, one pass):
   1. material enters at the nozzle (insertion keeps every per-vertex array in step);
   2. relaxation times and the solid-mode modulus follow temperature and solid fraction (material card);
-  3. tack switches on for hot vertices near the bed; welds form between hot touching strands and grow;
+  3. tack switches on for hot vertices near the bed; welds form between touching strands whose interface
+     (the mean of the two skins) is hot enough, hold from first contact, and grow necks and heal;
   4. the implicit mechanical step (Newton, intersection-free line search);
   5. the thermal step on the new geometry, with conduction through welds and into the bed;
   6. refinement of stretched edges, again keeping all per-vertex arrays in step.
@@ -47,6 +48,8 @@ class VTPConfig:
     newton_tol: float = 1e-3
     shells: int = 1
     h_contact: float = 2000.0          # W/m^2/K, weld and bed contact conductance (placeholder)
+    weld_attach_stiffness: float | None = None  # N/m a weld has from first contact; None: carry the weight
+                                                # of 20 radii of thread within half the barrier range
     k_adh: float = 0.0                 # tack well stiffness (N/m); 0 disables tack
     d_adh_over_radius: float = 0.05
     save_every: float = 0.01           # s, decimated history (100 Hz)
@@ -75,10 +78,13 @@ class VTPSimulation:
         props = self.card.thermal_props(T_air=cfg.T_air, T_room=cfg.T_air)
         self.thermal = thermal_mod.ThermalState.uniform(self.rod.n, cfg.T_nozzle, shells=cfg.shells, props=props)
         self.dhat = cfg.dhat_over_radius * r0
-        self.welds = Welds(exclude=int(math.ceil(math.pi * r0 / self.h0)) + 2)
-        self.sc = SelfContact(thickness=2 * r0, dhat=self.dhat, kappa=1.0)
         # barrier sized to carry the weight of 20 radii of thread per contact pair at half its range
         weight = self.card.density * 9.81 * math.pi * r0**2 * 20 * r0
+        # a new weld holds that load within half the barrier range: hot contacts attach before necks grow
+        k_attach = cfg.weld_attach_stiffness if cfg.weld_attach_stiffness is not None else weight / (0.5 * self.dhat)
+        self.welds = Welds(exclude=int(math.ceil(math.pi * r0 / self.h0)) + 2, k_attach=k_attach,
+                           t_full=self.card.weld_full_heal_time, strength=self.card.weld_strength)
+        self.sc = SelfContact(thickness=2 * r0, dhat=self.dhat, kappa=1.0)
         kappa = self.sc.kappa_for_load(weight)
         self.sc.kappa = kappa
         self.sc.set_topology(self.rod.x, edge_len=self.h0)
@@ -126,9 +132,10 @@ class VTPSimulation:
                 continue
             if min(la, lb) < lo:
                 del blocked[i]
+                dx = rod.x[i - 1] - rod.x[i]  # welds on vertex i move to i - 1 keeping their force
                 rod.merge_vertex(i)
                 self.thermal.merge_vertex(i)
-                self.welds.remap_merge(i)
+                self.welds.remap_merge(i, dx)
                 self.birth = np.delete(self.birth, i)
                 count += 1
             else:
@@ -149,15 +156,20 @@ class VTPSimulation:
         r_v = rod.vertex_radius()
         Ts = th.T_surface
         self.plane.tack_mask = Ts >= card.tack_temperature
-        # welds form between strands that are in contact by the barrier's own measure: nominal thickness
+        # welds form between strands that are in contact by the barrier's own measure (nominal thickness)
+        # and whose interface, at the mean of the two skin temperatures, is at least the weld temperature
         r_contact = np.full(rod.n, cfg.thread_radius)
         self.welds.detect(rod.x, Ts, card.weld_temperature, r_contact, self.dhat)
         if len(self.welds):
             wi, wj = self.welds.i, self.welds.j
-            Tp = 0.5 * (Ts[wi] + Ts[wj])
+            Tp = 0.5 * (Ts[wi] + Ts[wj])  # interface temperature
             cp = 0.5 * (chi[wi] + chi[wj])
-            mu = card.zero_shear_viscosity * card.shift_factor(Tp) * np.exp(card.chi_relax_beta * cp)
+            aT = card.shift_factor(Tp)
+            mu = card.zero_shear_viscosity * aT * np.exp(card.chi_relax_beta * cp)
             self.welds.grow(h, card.surface_tension, mu)
+            # interdiffusion: equivalent time at T_ref while the interface is above the weld temperature,
+            # slowed as hard segments order
+            self.welds.heal(h, np.where(Tp >= card.weld_temperature, np.clip(1.0 - cp, 0.0, 1.0) / aT, 0.0))
             # placeholder bond modulus: the solid modulus at the pair's solid fraction, floored for the melt
             self.welds.set_stiffness(3.0 * card.G_solid * np.maximum(cp, 0.01))
         if inserted:
@@ -253,6 +265,8 @@ class VTPSimulation:
             g["birth"] = self.birth
             g["weld_i"], g["weld_j"] = self.welds.i, self.welds.j
             g["weld_neck_radius"] = self.welds.neck_radius
+            g["weld_healing"] = self.welds.healing
+            g["weld_capacity"] = self.welds.capacity
             hist = f.create_group("history")
             for k, fr in enumerate(self.frames):
                 s = hist.create_group(f"{k:06d}")

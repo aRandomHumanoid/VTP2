@@ -91,7 +91,11 @@ def _case_title(params):
     if "ratio" in params:
         return f"M0 belt coiling, belt/feed = {params['ratio']:.2f}"
     if "nozzle_radius" in params and "height" in params:
-        return f"M1 viscous coiling, H = {1e3 * params['height']:.0f} mm"
+        # runs saved before the no-slip ties existed carry neither flag, and had no ties
+        plate, threads = bool(params.get("stick_plate", False)), bool(params.get("stick_threads", False))
+        ties = {(False, False): "no ties", (True, False): "plate ties", (False, True): "strand ties",
+                (True, True): "strand and plate ties"}[(plate, threads)]
+        return f"M1 viscous coiling, H = {1e3 * params['height']:.0f} mm, {ties}"
     return ""
 
 

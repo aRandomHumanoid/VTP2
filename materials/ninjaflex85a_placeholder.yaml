@@ -1,7 +1,9 @@
-# PLACEHOLDER material card. Every value here is an order-of-magnitude estimate taken from the
-# VTP simulator design document's "Physical regime" section or typical TPU literature ranges.
-# None of it is a measurement of this material. Replace each entry with the measured value and
-# its source (instrument, sample, date, fit) before any validation run (milestone M2).
+# PLACEHOLDER material card. Most values here are order-of-magnitude estimates taken from the
+# VTP simulator design document's "Physical regime" section or typical TPU literature ranges; a few come
+# from the NinjaFlex datasheet or the TPU literature summarised in reports/Strand weld strength vs
+# temperature.md, as each source says. None of it is a measurement of this material's sample. Replace each
+# entry with the measured value and its source (instrument, sample, date, fit) before any validation run
+# (milestone M2).
 name: NinjaFlex 85A
 status: placeholder
 
@@ -10,22 +12,25 @@ heat_capacity: {value: 1800.0, units: J/kg/K, source: "placeholder: design doc e
 thermal_conductivity: {value: 0.2, units: W/m/K, source: "placeholder: design doc estimate"}
 emissivity: {value: 0.9, units: "-", source: "placeholder: typical polymer"}
 surface_tension: {value: 0.03, units: N/m, source: "placeholder: design doc estimate"}
+tensile_strength: {value: 2.6e7, units: Pa, source: "NinjaFlex 85A datasheet: tensile strength of printed bars, 26 MPa"}
 
 viscoelastic:
-  # Prony series at T_ref, about one mode per decade; zero-shear viscosity sum(G*lambda) ~ 1.1e3 Pa s
+  # Prony series at T_ref, about one mode per decade; zero-shear viscosity sum(G*lambda) = 3.7e3 Pa s
   prony:
     - {G: {value: 2.0e5, units: Pa, source: placeholder}, lambda: {value: 1.0e-3, units: s, source: placeholder}}
     - {G: {value: 5.0e4, units: Pa, source: placeholder}, lambda: {value: 1.0e-2, units: s, source: placeholder}}
     - {G: {value: 1.0e4, units: Pa, source: placeholder}, lambda: {value: 1.0e-1, units: s, source: placeholder}}
     - {G: {value: 2.0e3, units: Pa, source: placeholder}, lambda: {value: 1.0e+0, units: s, source: placeholder}}
   shift:
-    type: WLF
-    C1: {value: 8.86, source: "placeholder: universal WLF constants"}
-    C2: {value: 101.6, units: K, source: "placeholder: universal WLF constants"}
+    # Arrhenius with the TPU melt's flow activation energy. The universal WLF constants used before were
+    # 2-13 times steeper than that and diverged at 108 C. Hard-segment ordering on cooling is left to the
+    # solid-fraction term (chi_relax_beta) until NinjaFlex rheology is measured.
+    type: arrhenius
+    Ea: {value: 1.37e5, units: J/mol, source: "TPU melt flow activation energy 131-144 kJ/mol (Hentschel & Munstedt 2001; Lu et al. 2003), mid value"}
     T_ref: {value: 483.15, units: K, source: "placeholder: 210 C extrusion temperature"}
 
 solidification:
-  G_solid: {value: 1.0e7, units: Pa, source: "placeholder: TPU 85A room-temperature shear modulus order"}
+  G_solid: {value: 4.0e6, units: Pa, source: "NinjaFlex 85A datasheet tensile modulus 12 MPa, G = E/3"}
   chi_relax_beta: {value: 12.0, source: "placeholder: relaxation slows e^12 at full solid fraction"}
   latent_heat: {value: 2.0e4, units: J/kg, source: "placeholder: small hard-segment ordering enthalpy"}
   nakamura:
@@ -36,5 +41,8 @@ solidification:
 
 contact:
   tack_temperature: {value: 423.15, units: K, source: placeholder}
-  weld_temperature: {value: 443.15, units: K, source: placeholder}
+  # Strands weld when their interface temperature, the mean of the two skin temperatures, reaches this.
+  weld_temperature: {value: 423.15, units: K, source: "placeholder within 130-170 C, bracketed by 85A TPU flow and hard-segment melting temperatures; never measured for TPU-TPU welds"}
+  heal_time_fraction: {value: 1.0, source: "placeholder: full strength at one longest relaxation time (Wool); the evidence allows 0.03-1"}
+  weld_strength_fraction: {value: 0.6, source: "placeholder: extrusion-printed welds reach 40-85% of bulk strength"}
   friction: {value: 0.5, source: placeholder}
