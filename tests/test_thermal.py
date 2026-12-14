@@ -114,4 +114,6 @@ def test_material_card_loads_and_sets_relaxation():
     assert np.allclose(rod.relax_s[:, :-1], card.prony_lambda[None, :])
     card.apply(rod, T - 30.0, np.full(rod.n, 0.5))
     assert np.all(rod.relax_s[:, 0] > 10 * card.prony_lambda[0])  # colder and partly solid: slower
-    assert np.allclose(rod.mod_s[:, -1], 0.5)
+    assert np.allclose(rod.mod_s[:, -1], 0.0)        # 180 C: hard domains dissolved, the solid mode carries nothing
+    card.apply(rod, np.full(rod.n, 373.15), np.full(rod.n, 0.5))
+    assert np.allclose(rod.mod_s[:, -1], 0.5 * 0.6)  # 100 C: chi f(T), f = 0.6

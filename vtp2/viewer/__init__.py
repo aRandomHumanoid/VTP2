@@ -210,12 +210,16 @@ def _nozzle_title(nozzle):
     if nozzle.startswith("KlipperReplay"):
         m = re.match(r"KlipperReplay\(([^,)]*)", nozzle)
         return f"Klipper replay: {m.group(1)}" if m else "Klipper replay"
-    m = re.match(r"AnalyticNozzle\(position0=\(([^)]*)\), velocity=\(([^)]*)\)", nozzle)
+    m = re.match(r"(AnalyticNozzle|PausingNozzle)\(position0=\(([^)]*)\), velocity=\(([^)]*)\)", nozzle)
     if m:
-        p0 = [float(s) for s in m.group(1).split(",")]
-        v = [float(s) for s in m.group(2).split(",")]
+        p0 = [float(s) for s in m.group(2).split(",")]
+        v = [float(s) for s in m.group(3).split(",")]
         speed = 1e3 * float(np.linalg.norm(v))
         where = f"H = {1e3 * p0[2]:.2f} mm"
+        if m.group(1) == "PausingNozzle":
+            T = re.search(r"period=([\d.eE+-]+)", nozzle); f = re.search(r"pause_fraction=([\d.eE+-]+)", nozzle)
+            T, f = (float(T.group(1)) if T else 0.0), (float(f.group(1)) if f else 0.0)
+            return f"Stop-and-go line, {speed:.0f} mm/s moving, paused {100 * f:.0f}% of each {1e3 * T:.0f} ms, {where}"
         return f"Single line, V = {speed:.0f} mm/s, {where}" if speed > 0 else f"Stationary nozzle, {where}"
     return ""
 

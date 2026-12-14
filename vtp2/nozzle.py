@@ -38,6 +38,40 @@ class AnalyticNozzle:
         return float(self.speed)
 
 
+@dataclass
+class PausingNozzle:
+    """Nozzle that travels in stop-and-go cycles while extruding continuously: in each `period` it moves at
+    `velocity` for the first (1 - pause_fraction) of the period and stands still for the rest. Extrusion along the
+    axis never stops. With velocity = V_avg / (1 - pause_fraction) the average travel matches a steady nozzle at
+    V_avg."""
+    position0: tuple
+    velocity: tuple = (0.0, 0.0, 0.0)
+    axis: tuple = (0.0, 0.0, -1.0)
+    speed: float = 0.01
+    period: float = 0.3
+    pause_fraction: float = 0.5
+
+    def _moving_time(self, t):
+        T, m = float(self.period), (1.0 - float(self.pause_fraction)) * float(self.period)
+        n = np.floor(t / T)
+        return n * m + min(t - n * T, m)
+
+    def position(self, t):
+        return np.asarray(self.position0, float) + self._moving_time(t) * np.asarray(self.velocity, float)
+
+    def nozzle_velocity(self, t):
+        T, m = float(self.period), (1.0 - float(self.pause_fraction)) * float(self.period)
+        moving = (t - np.floor(t / T) * T) < m
+        return np.asarray(self.velocity, float) * (1.0 if moving else 0.0)
+
+    def direction(self, t):
+        d = np.asarray(self.axis, float)
+        return d / np.linalg.norm(d)
+
+    def exit_speed(self, t):
+        return float(self.speed)
+
+
 class NozzleFeeder:
     def __init__(self, rod: Rod, nozzle, h0, t0=0.0):
         self.rod = rod

@@ -74,11 +74,14 @@ def main():
     ap.add_argument("--bed-molten", choices=["mode", "peel", "hold"], default="mode")
     ap.add_argument("--bed-g0", type=float, default=None, help="fresh-contact adhesion energy G0, J/m^2 (default: card)")
     ap.add_argument("--material", type=str, default=str(ROOT / "materials" / "ninjaflex85a_placeholder.yaml"))
+    ap.add_argument("--bed-temp", type=float, default=60.0,
+                    help="bed set temperature, C (PEI-coated steel; the surface runs about 15%% of the way to room "
+                         "temperature below it)")
     ap.add_argument("--out", type=str, default=None)
     a = ap.parse_args()
     nz, t0, (t, x, y, z, e, Q) = build_nozzle(a.program)
     nozzle = SINozzle(nz, t0, a.program)
-    cfg = VTPConfig(material=a.material, bed_molten=a.bed_molten, bed_g0=a.bed_g0)
+    cfg = VTPConfig(material=a.material, bed_molten=a.bed_molten, bed_g0=a.bed_g0, T_bed=a.bed_temp + 273.15)
     C_max = max(nozzle.exit_speed(s) for s in np.linspace(0.0, a.time, 400))
     cfg.dt = min(cfg.dt, cfg.h0_over_radius * cfg.thread_radius / (2.0 * max(C_max, 1e-6)))
     tag = f"{a.program}_{a.bed_molten}" + (f"_g{a.bed_g0:g}" if a.bed_g0 is not None else "")

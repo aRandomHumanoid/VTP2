@@ -200,6 +200,16 @@ def _card():
     return MaterialCard.load(ROOT / "materials" / "ninjaflex85a_placeholder.yaml")
 
 
+def _report_card():
+    """The card with the melt spectrum reports/TPU melt relaxation and green strength.md computed its tables with (the
+    earlier placeholder's 2e5, 5e4, 1e4, 2e3 Pa at 1 ms to 1 s), so those tables stay a check on the stress rule
+    whatever spectrum the card now holds."""
+    c = _card()
+    c.prony_G = np.array([2e5, 5e4, 1e4, 2e3])
+    c.prony_lambda = np.array([1e-3, 1e-2, 1e-1, 1.0])
+    return c
+
+
 def test_melt_moduli_have_the_maxwell_limits():
     c = _card()
     Gp, Gpp = c.melt_moduli(np.array([483.15]), np.array([1e-4]))
@@ -210,8 +220,8 @@ def test_melt_moduli_have_the_maxwell_limits():
 
 
 def _switch_temperature(rate, G0=0.08):
-    """Skin temperature (C) where s_int = s_coh for one wetted anchor (bisection)."""
-    c = _card()
+    """Skin temperature (C) where s_int = s_coh for one wetted anchor (bisection), with the report's spectrum."""
+    c = _report_card()
     b = BedBonds(W=G0, width=3e-5)
     b.detect(_line(1), np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, 100.0)
     lo, hi = 380.0, 560.0                              # K: peels when cool, draws when hot
@@ -224,7 +234,7 @@ def _switch_temperature(rate, G0=0.08):
 
 @pytest.mark.parametrize("rate,T_report", [(1.0, 170.0), (10.0, 200.0), (100.0, 233.0)])
 def test_the_mode_switch_sits_where_the_report_puts_it(rate, T_report):
-    """reports/TPU melt relaxation and green strength.md, Table 2, G0 = 0.08 J/m^2, a = 15 um, card spectrum."""
+    """reports/TPU melt relaxation and green strength.md, Table 2, G0 = 0.08 J/m^2, a = 15 um, that report's spectrum."""
     assert _switch_temperature(rate) == pytest.approx(T_report, abs=4.0)
 
 

@@ -5,9 +5,10 @@ so each number in a simulation traces to a measurement. Cards marked status: pla
 order-of-magnitude values only and must not be used for validation.
 
 Rod modes built from a card: one Maxwell mode per Prony term (E_k = 3 G_k for stretch and bending,
-G_k for twist, lambda_k(T) = a_T(T) lambda_k) plus one solid mode (lambda = inf) whose modulus grows
-with the solid fraction chi. Solid fraction also multiplies the relaxation times by exp(beta * chi),
-so solid thread stops flowing.
+G_k for twist, lambda_k(T) = a_T(T) lambda_k) plus one solid mode (lambda = inf) whose modulus is
+G_solid f(T) chi: it grows with the solid fraction chi and fades as the temperature factor f(T) falls toward the
+hard domains' dissolution, and what it gains is born stress-free in the current shape (Rod.set_mode_modulus).
+Solid fraction also multiplies the relaxation times by exp(beta * chi), so solid thread stops flowing.
 """
 from __future__ import annotations
 
@@ -55,12 +56,21 @@ class MaterialCard:
     bed_contact_width: float = 3e-5         # m, width of the strip a landed round thread touches
     bed_fresh_adhesion_energy: float = 1.0  # J/m^2, G0 of a fresh wetted bed contact, which picks peel or string
     weld_healed_energy: float = 20.0        # J/m^2, debonding energy of a healed molten weld neck at printing rates
+    # f(T), the solid modulus's temperature factor: piecewise linear through these points, constant beyond them;
+    # None: f = 1 at every temperature
+    solid_factor_T: np.ndarray | None = None  # K
+    solid_factor: np.ndarray | None = None
 
     @classmethod
     def load(cls, path):
         d = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         prony = d["viscoelastic"]["prony"]
         nk = d.get("solidification", {}).get("nakamura")
+        sf = d.get("solidification", {}).get("G_solid_temperature_factor")
+        if nk is not None:
+            # D: full width at half maximum on both sides; D_below / D_above: separate widths below and above T_max
+            D_below = float(_v(nk["D_below"] if "D_below" in nk else nk["D"]))
+            D_above = float(_v(nk["D_above"])) if "D_above" in nk else None
         return cls(
             name=d["name"], status=d.get("status", "measured"),
             density=float(_v(d["density"])), cp=float(_v(d["heat_capacity"])),
@@ -73,7 +83,7 @@ class MaterialCard:
             chi_relax_beta=float(_v(d["solidification"].get("chi_relax_beta", 10.0))),
             nakamura=None if nk is None else Nakamura(
                 n=float(_v(nk["n"])), K_max=float(_v(nk["K_max"])), T_max=float(_v(nk["T_max"])),
-                D=float(_v(nk["D"])), latent_heat=float(_v(d["solidification"]["latent_heat"]))),
+                D=D_below, D_above=D_above, latent_heat=float(_v(d["solidification"]["latent_heat"]))),
             tack_temperature=float(_v(d["contact"]["tack_temperature"])),
             weld_temperature=float(_v(d["contact"]["weld_temperature"])),
             friction=float(_v(d["contact"]["friction"])),
@@ -86,6 +96,8 @@ class MaterialCard:
                 ("bed_peel_energy", "bed_peel_energy"), ("bed_strength", "bed_strength"),
                 ("bed_contact_width", "bed_contact_width"), ("bed_fresh_adhesion_energy", "bed_fresh_adhesion_energy"),
                 ("weld_healed_energy", "weld_healed_energy")) if key in d["contact"]},
+            solid_factor_T=None if sf is None else np.array([float(t) for t in _v(sf["T"])]),
+            solid_factor=None if sf is None else np.array([float(f) for f in _v(sf["factor"])]),
         )
 
     def viscosity(self, T, chi=0.0):
@@ -101,6 +113,13 @@ class MaterialCard:
         xk = w[:, None] * lam
         d = 1.0 + xk * xk
         return (np.sum(self.prony_G * xk * xk / d, axis=1), np.sum(self.prony_G * xk / d, axis=1))
+
+    def solid_temperature_factor(self, T):
+        """f(T), the factor on G_solid at temperature T (K): 1 when the card gives no table."""
+        T = np.asarray(T, dtype=float)
+        if self.solid_factor_T is None:
+            return np.ones_like(T)
+        return np.interp(T, self.solid_factor_T, self.solid_factor)
 
     @property
     def plane_strain_modulus(self):
@@ -142,14 +161,15 @@ class MaterialCard:
                             nakamura=self.nakamura, **kw)
 
     def apply(self, rod, T_vertex, chi_vertex):
-        """Set the rod's per-element relaxation times and solid-mode modulus from T and chi at vertices."""
+        """Set the rod's per-element relaxation times and solid-mode modulus from T and chi at vertices. The solid
+        mode's multiplier is chi f(T); what it gains is born stress-free in the rod's current shape."""
         K = self.prony_lambda.size
         Te = 0.5 * (T_vertex[:-1] + T_vertex[1:])
         ce = 0.5 * (chi_vertex[:-1] + chi_vertex[1:])
         Tb = T_vertex[1:-1]
         cb = chi_vertex[1:-1]
-        for T_, c_, relax, mod in ((Te, ce, rod.relax_s, rod.mod_s), (Tb, cb, rod.relax_b, rod.mod_b)):
+        for T_, c_, relax in ((Te, ce, rod.relax_s), (Tb, cb, rod.relax_b)):
             a = self.shift_factor(T_) * np.exp(self.chi_relax_beta * c_)
             relax[:, :K] = a[:, None] * self.prony_lambda[None, :]
             relax[:, K] = np.inf
-            mod[:, K] = c_
+        rod.set_mode_modulus(K, ce * self.solid_temperature_factor(Te), cb * self.solid_temperature_factor(Tb))

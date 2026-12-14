@@ -72,10 +72,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--time", type=float, default=0.5)
     ap.add_argument("--material", type=str, default=str(ROOT / "materials" / "ninjaflex85a_placeholder.yaml"))
+    ap.add_argument("--bed-temp", type=float, default=60.0,
+                    help="bed set temperature, C (PEI-coated steel; the surface runs about 15%% of the way to room "
+                         "temperature below it)")
     a = ap.parse_args()
     nz, t0, ex = build_nozzle()
     nozzle = SINozzle(nz, t0)
-    cfg = VTPConfig(material=a.material)
+    cfg = VTPConfig(material=a.material, T_bed=a.bed_temp + 273.15)
     # two steps per inserted vertex at the fastest exit speed in the window
     C_max = max(nozzle.exit_speed(t) for t in np.linspace(0.0, a.time, 200))
     cfg.dt = min(cfg.dt, cfg.h0_over_radius * cfg.thread_radius / (2.0 * C_max))

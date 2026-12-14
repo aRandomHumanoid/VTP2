@@ -7,7 +7,10 @@ Order within a step (staggered coupling, one pass):
      damage updated after each solve); welds form between touching strands whose interface (the mean of the two
      skins) is hot enough, hold from first contact, and grow necks and heal;
   4. the implicit mechanical step (Newton, intersection-free line search);
-  5. the thermal step on the new geometry, with conduction through welds and into the bed;
+  5. the thermal step on the new geometry: over a heated bed (thermal_bc "printer", reports/Thread bed cooling on
+     PEI steel.md) each vertex convects and radiates from its exposed perimeter to the warm air and radiant
+     surroundings at its height, thread lying on the bed conducts to the bed surface, touching threads conduct to
+     each other, and nearby thread takes over part of the air and radiant exchange;
   6. refinement of stretched edges, again keeping all per-vertex arrays in step.
 Every vertex records its deposition time (when it left the nozzle), which the M5 tangling metrics use.
 """
@@ -63,14 +66,35 @@ class VTPConfig:
     min_edge_factor: float = 0.4
     dt: float = 8e-4                   # s (two steps per inserted vertex at 30 mm/s)
     T_nozzle: float = 483.15           # K
-    T_bed: float = 333.15              # K
-    T_air: float = 298.15              # K
+    T_bed: float = 333.15              # K, bed set point (60 C)
+    T_air: float = 298.15              # K, room air and walls
     air_speed: float = 0.0             # m/s (part-cooling fan)
+    thermal_bc: str = "printer"        # "printer": heated, coated steel bed with its warm air and radiant view
+                                       # (reports/Thread bed cooling on PEI steel.md); "legacy": room air and walls
+                                       # everywhere, bed term h_contact 2 r l / 10 toward T_bed, welds conduct
+                                       # through their necks
+    bed_coating_thickness: float = 1.5e-4  # m, polymer over the steel: 0.15 mm PEI film; 7.5e-5 powder-coated
+                                           # (textured) PEI; 0 bare steel
+    bed_coating_conductivity: float = 0.22  # W/m/K, PEI
+    bed_surface_drop: float = 0.15     # bed surface T_set - f (T_set - T_room): 55 C at a 60 C set point
+    bed_air_fraction: float = 0.85     # air at the bed surface T_room + f (T_set - T_room), decaying with height
+    bed_air_decay_height: float | None = None  # m; None: 9.4 mm ((T_set - T_room) / 41 K)^(-1/4)
+    bed_emissivity: float = 0.9
+    strand_conductance: float | None = None  # W/m/K between touching threads; None: two constrictions in series
+                                             # (about 0.2)
+    thermal_halo: bool = True          # nearby thread takes over part of the air and radiant exchange
+    halo_radius: float = 3e-3          # m, the still-air film a 0.5 mm thread convects through
+    halo_every: float = 0.01           # s between halo updates
+    halo_convection_factor: float = 3.0  # convective share 1 - exp(-c S) against the radiant 1 - exp(-S) (S: summed
+                                         # view factor): a parallel neighbour 0.5-2 mm away shields 2.5-4 times more
+                                         # of the conduction film than of the view
+    h_air_factor: float = 1.0          # factor on the convection coefficient (sensitivity: a measured free-strand
+                                       # 20-40 W/m^2/K against the correlations' 55-68)
     mu_bed: float = 0.5
     dhat_over_radius: float = 0.02
     newton_tol: float = 1e-3
     shells: int = 1
-    h_contact: float = 2000.0          # W/m^2/K, weld and bed contact conductance (placeholder)
+    h_contact: float = 2000.0          # W/m^2/K, weld and bed contact conductance (placeholder; legacy thermal_bc)
     weld_attach_stiffness: float | None = None  # N/m a weld has from first contact; None: carry the weight
                                                 # of 20 radii of thread within half the barrier range
     pile_stop_diameters: float | None = 1.0  # stop when thread laid earlier lies under the nozzle face within this
@@ -131,6 +155,8 @@ class VTPSimulation:
         self.rod.contact_radius = r0
         props = self.card.thermal_props(T_air=cfg.T_air, T_room=cfg.T_air)
         self.thermal = thermal_mod.ThermalState.uniform(self.rod.n, cfg.T_nozzle, shells=cfg.shells, props=props)
+        if cfg.thermal_bc not in ("printer", "legacy"):
+            raise ValueError(f"thermal_bc must be 'printer' or 'legacy', not {cfg.thermal_bc!r}")
         self.dhat = cfg.dhat_over_radius * r0
         # barrier sized to carry the weight of 20 radii of thread per contact pair at half its range
         weight = self.card.density * 9.81 * math.pi * r0**2 * 20 * r0
@@ -158,6 +184,18 @@ class VTPSimulation:
                                   mu=cfg.mu_bed, eps_v=1e-3)
         self.plane.k_adh = cfg.k_adh
         self.plane.d_adh = cfg.d_adh_over_radius * r0
+        self.env = None  # what the thread exchanges heat with, over a heated bed
+        if cfg.thermal_bc == "printer":
+            self.env = thermal_mod.PrinterBed(
+                T_set=cfg.T_bed, T_room=cfg.T_air, surface_drop=cfg.bed_surface_drop, air_fraction=cfg.bed_air_fraction,
+                decay_height=cfg.bed_air_decay_height, emissivity=cfg.bed_emissivity,
+                coat_thickness=cfg.bed_coating_thickness, coat_conductivity=cfg.bed_coating_conductivity,
+                z0=self.plane.z0)
+        # the bed temperature thread on it approaches: the surface over a heated bed, else the set point
+        self.T_bed_sink = self.env.T_surface if self.env is not None else cfg.T_bed
+        self.halo_S = np.zeros(self.rod.n)            # summed view factor to nearby thread, per vertex
+        self.halo_T = np.full(self.rod.n, cfg.T_nozzle)  # K, its view-weighted surface temperature
+        self._halo_t = -math.inf
         extras = [self.welds]
         self.bed = None
         if cfg.bed_adhesion:
@@ -208,6 +246,9 @@ class VTPSimulation:
             self.bed.remap_insert_before_last(n_old)
         self.birth = np.insert(self.birth, n_old - 1, self.t)
         self.rest_time = np.insert(self.rest_time, n_old - 1, 0.0)
+        k = max(n_old - 2, 0)  # the new vertex sits beside the last free one: it shares its surroundings
+        self.halo_S = np.insert(self.halo_S, n_old - 1, self.halo_S[k])
+        self.halo_T = np.insert(self.halo_T, n_old - 1, self.halo_T[k])
 
     def _refine(self):
         rod = self.rod
@@ -224,6 +265,8 @@ class VTPSimulation:
                     self.bed.remap_split(j)
                 self.birth = np.insert(self.birth, j + 1, 0.5 * (self.birth[j] + self.birth[j + 1]))
                 self.rest_time = np.insert(self.rest_time, j + 1, 0.0)  # a new vertex starts unsettled
+                self.halo_S = np.insert(self.halo_S, j + 1, 0.5 * (self.halo_S[j] + self.halo_S[j + 1]))
+                self.halo_T = np.insert(self.halo_T, j + 1, 0.5 * (self.halo_T[j] + self.halo_T[j + 1]))
                 count += 1
             else:
                 j += 1
@@ -247,6 +290,8 @@ class VTPSimulation:
                     self.bed.remap_merge(i)
                 self.birth = np.delete(self.birth, i)
                 self.rest_time = np.delete(self.rest_time, i)
+                self.halo_S = np.delete(self.halo_S, i)
+                self.halo_T = np.delete(self.halo_T, i)
                 count += 1
             else:
                 i += 1
@@ -280,7 +325,8 @@ class VTPSimulation:
             # interdiffusion: equivalent time at T_ref while the interface is above the weld temperature,
             # slowed as hard segments order
             self.welds.heal(h, np.where(Tp >= card.weld_temperature, np.clip(1.0 - cp, 0.0, 1.0) / aT, 0.0))
-            # placeholder bond modulus: the solid modulus at the pair's solid fraction, floored for the melt
+            # placeholder bond modulus: the room-temperature solid modulus at the pair's solid fraction, floored for
+            # the melt (not the temperature-faded solid mode of the rod, which would leave a hot weld only k_attach)
             self.welds.set_stiffness(3.0 * card.G_solid * np.maximum(cp, 0.01))
         bed = self.bed
         if bed is not None:
@@ -334,30 +380,73 @@ class VTPSimulation:
         at_rest = np.linalg.norm(rod.v, axis=1) <= cfg.static_speed
         self.rest_time = np.where(at_rest, self.rest_time + h, 0.0)
         if bed is not None:
-            bed.update_damage(rod.x, _voronoi_lengths(rod.x), Ts, card.bed_freeze_temperature, cfg.T_bed,
+            bed.update_damage(rod.x, _voronoi_lengths(rod.x), Ts, card.bed_freeze_temperature, self.T_bed_sink,
                               rate=rate, moduli=card.melt_moduli)
         self.welds.update_failure(rod.x, Ts, card.weld_temperature, rate, card.melt_moduli)
         self.feeder.after_step(h)
         self.t += h
-        # thermal step on the new geometry
-        ell = np.zeros(rod.n)
-        el = np.linalg.norm(np.diff(rod.x, axis=0), axis=1)
-        ell[:-1] += 0.5 * el
-        ell[1:] += 0.5 * el
-        rel = np.linalg.norm(rod.v - np.array([0.0, 0.0, 0.0])[None, :], axis=1)
-        rel = np.sqrt(rel**2 + cfg.air_speed**2)
-        pair = None
-        if len(self.welds):
-            pair = (self.welds.i, self.welds.j, cfg.h_contact * self.welds.neck_area)
-        gap = rod.x[:, 2] - rod.vertex_radius()
-        on_bed = np.nonzero(gap < 2 * self.dhat)[0]
-        bed = (on_bed, cfg.h_contact * 2 * rod.vertex_radius()[on_bed] * ell[on_bed] * 0.1,
-               np.full(on_bed.size, cfg.T_bed)) if on_bed.size else None
-        thermal_mod.step(th, rod.x, rod.vertex_radius(), ell, h, rel_speed=rel,
-                         fixed=[rod.n - 2, rod.n - 1], pair_conductance=pair, bed_conductance=bed)
+        self._thermal_step(h)  # on the new geometry
         if self._refine():
             self.sc.set_topology(rod.x, edge_len=self.h0)
         return info
+
+    def _thermal_step(self, h):
+        cfg, rod, th, card = self.cfg, self.rod, self.thermal, self.card
+        ell = _voronoi_lengths(rod.x)
+        r_v = rod.vertex_radius()
+        rel = np.sqrt(np.sum(rod.v**2, axis=1) + cfg.air_speed**2)
+        fixed = [rod.n - 2, rod.n - 1]
+        if self.env is None:  # legacy: room air and walls everywhere, a weak bed term, welds conduct through necks
+            pair = None
+            if len(self.welds):
+                pair = (self.welds.i, self.welds.j, cfg.h_contact * self.welds.neck_area)
+            gap = rod.x[:, 2] - r_v
+            on_bed = np.nonzero(gap < 2 * self.dhat)[0]
+            bed = (on_bed, cfg.h_contact * 2 * r_v[on_bed] * ell[on_bed] * 0.1,
+                   np.full(on_bed.size, cfg.T_bed)) if on_bed.size else None
+            thermal_mod.step(th, rod.x, r_v, ell, h, rel_speed=rel, fixed=fixed, pair_conductance=pair,
+                             bed_conductance=bed, h_scale=cfg.h_air_factor)
+            return
+        env = self.env
+        Ts = th.T_surface
+        r0 = cfg.thread_radius
+        z = rod.x[:, 2]
+        # contact by the barrier's own measure (nominal thickness), with the thermal margin of two barrier ranges
+        on_bed = z - self.plane.z0 - r0 < 2.0 * self.dhat
+        touch = 2.0 * r0 + 2.0 * self.dhat
+        ci, cj, passages = thermal_mod.strand_contacts(rod.x, touch, self.welds.exclude)
+        # thread on the bed convects and radiates from its upper half (G'_bed counts the air below its centre); each
+        # thread it touches hides the quarter of its perimeter facing it
+        exposed = np.clip(1.0 - 0.5 * on_bed - 0.25 * passages, 0.0, 1.0)
+        T_a = env.air_temperature(z)
+        T_rad = env.radiant_temperature(np.where(on_bed, env.VIEW_LYING, env.VIEW_FREE))
+        if cfg.thermal_halo:
+            if self.t - self._halo_t >= cfg.halo_every - 1e-12 or self.halo_S.size != rod.n:
+                self.halo_S, self.halo_T = thermal_mod.neighbour_halo(rod.x, r_v, ell, Ts, cfg.halo_radius,
+                                                                      self.welds.exclude, touch)
+                self._halo_t = self.t
+            f_rad = 1.0 - np.exp(-self.halo_S)
+            f_conv = 1.0 - np.exp(-cfg.halo_convection_factor * self.halo_S)
+            T_a = (1.0 - f_conv) * T_a + f_conv * self.halo_T
+            T_rad = ((1.0 - f_rad) * T_rad**4 + f_rad * self.halo_T**4) ** 0.25
+        bed = None
+        bi = np.nonzero(on_bed)[0]
+        if bi.size:
+            k_air = thermal_mod.air_conductivity(0.5 * (Ts[bi] + env.T_surface))
+            G = thermal_mod.bed_line_conductance(r_v[bi], card.k, k_air, env.coat_thickness, env.coat_conductivity)
+            bed = (bi, G * ell[bi], np.full(bi.size, env.T_surface))
+        pair = None
+        if ci.size:
+            if cfg.strand_conductance is not None:
+                g = np.full(ci.size, cfg.strand_conductance)
+            else:
+                g = thermal_mod.strand_line_conductance(0.5 * (r_v[ci] + r_v[cj]), card.k,
+                                                        thermal_mod.air_conductivity(0.5 * (Ts[ci] + Ts[cj])))
+            # each vertex links to the nearest vertex of each passage it touches with half its share of length; the
+            # partner's own link back supplies the other half, so a side-by-side contact conducts g per metre
+            pair = (ci, cj, 0.5 * g * ell[ci])
+        thermal_mod.step(th, rod.x, r_v, ell, h, rel_speed=rel, fixed=fixed, pair_conductance=pair,
+                         bed_conductance=bed, exposed=exposed, T_air=T_a, T_rad=T_rad, h_scale=cfg.h_air_factor)
 
     # ---------------------------------------------------------------- running and output
 
