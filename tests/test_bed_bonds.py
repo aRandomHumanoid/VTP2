@@ -20,11 +20,12 @@ def _line(n=10, z=R + 0.5 * DHAT):
 
 
 def _one_bond(k=100.0, w=1.0, sigma=1e5, W=0.08, G=10.0, hot_peel=True):
+    """One anchor; returns it and its anchor point (the vertex at the barrier's outer edge, unloaded)."""
     b = BedBonds(sigma=sigma, W=W, G_mature=G, width=3e-5, hot_peel=hot_peel)
     x = _line(1)
     b.detect(x, np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, k)
     b.w[:] = w
-    return b, x
+    return b, b.p.copy()
 
 
 def test_only_hot_vertices_in_contact_anchor():
@@ -36,9 +37,22 @@ def test_only_hot_vertices_in_contact_anchor():
     eligible[4] = False
     assert b.detect(x, np.full(6, R), T, T_TACK, DHAT, 100.0, eligible=eligible) == 3
     assert sorted(b.a.tolist()) == [0, 1, 3]
-    np.testing.assert_allclose(b.p, x[[0, 1, 3]])     # anchored where they are: no preload
+    np.testing.assert_allclose(b.p[:, :2], x[[0, 1, 3], :2])  # anchored where they are in the bed plane
+    np.testing.assert_allclose(b.p[:, 2], R + DHAT)          # normally at the barrier's outer edge
     assert b.detect(x, np.full(6, R), T, T_TACK, DHAT, 100.0, eligible=eligible) == 0  # no duplicates
-    assert b.energy(x) == 0.0
+    assert b.energy(x) == 0.0                                # no preload
+
+
+def test_the_barriers_own_push_does_not_load_an_anchor():
+    """Within its range the barrier pushes a vertex up; the anchor must not hold against that push."""
+    b = BedBonds()
+    x = _line(1, z=R + 0.1 * DHAT)                   # pressed deep into the barrier range
+    b.detect(x, np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, 100.0)
+    for z in (R + 0.1 * DHAT, R + 0.9 * DHAT, R + DHAT):   # rising back through the range: no tension
+        g, _ = b.gradient_hessian(np.array([[x[0, 0], 0.0, z]]))
+        assert np.all(g == 0.0)
+    g, _ = b.gradient_hessian(np.array([[x[0, 0], 0.0, R + DHAT + 1e-6]]))
+    assert g[2] == pytest.approx(100.0 * 1e-6)       # lifting off engages it
 
 
 def test_gradient_and_hessian_match_finite_differences():
@@ -170,6 +184,15 @@ def test_spreading_freezes_and_is_floored_at_the_rubbers_JKR_width():
     assert 1e-6 < b.half_width[0] < a0               # still spreading after 0.1 s
     assert b.half_width[1] == pytest.approx(a0)
     assert b.contact_width()[1] == pytest.approx(2 * a0)
+
+
+def test_a_heavy_load_never_spreads_the_contact_past_its_equilibrium_width():
+    b = BedBonds(grow_width=True)
+    x = _line(1)
+    b.detect(x, np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, 100.0)
+    for _ in range(200):                              # 400 N/m: a compressed viscous thread pressing into the bed
+        b.spread(1e-3, R, 0.03, np.full(1, 3.7e3), np.full(1, 400.0), np.full(1, 480.0), 3.7e5, 1.5e-5)
+    assert b.half_width[0] == pytest.approx(np.sqrt(2.0) * R)
 
 
 def test_remeshing_keeps_anchors_on_their_vertices():

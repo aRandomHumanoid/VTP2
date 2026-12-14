@@ -5,7 +5,8 @@ The model follows reports/Thread bed adhesion and deformation.md:
 * No slip from first contact. A hot thread does not slide or roll on the bed: the melt does not slip on the wall,
   a weight-sized load drags a molten contact at about 0.1-1 um/s, and every validated falling-thread model
   imposes no slip at the contact. So a vertex that enters bed contact (gap below the barrier range) with its
-  skin at or above the tack temperature is anchored where it is, with no preload. The gate is the thread's own
+  skin at or above the tack temperature is anchored where it is in the bed plane, with no preload; its normal
+  reference is the barrier's outer edge, so the barrier's own repulsion never loads the anchor. The gate is the thread's own
   skin temperature, not a mean with the bed (which never softens); a thread straight from the nozzle always
   passes it, and only thread that cooled in air for more than about a second touches down cold. Cold contacts
   and non-stick beds keep plain friction.
@@ -113,6 +114,9 @@ class BedBonds:
         self.D = np.zeros(0)                            # damage, frozen within a step
         self.formed = 0
         self.broken = 0
+        self.broken_molten = 0                          # of those, peeled while the skin was still molten
+        self.peak_peel_use = 0.0                        # largest normal force / capacity, undamaged anchors w >= 0.5
+        self.peak_shear_use = 0.0                       # largest shear force / capacity, same anchors once frozen
 
     def __len__(self):
         return self.a.size
@@ -143,8 +147,14 @@ class BedBonds:
             return 0
         k_new = np.broadcast_to(np.asarray(k_new, dtype=float), (x.shape[0],))[idx]
         m = idx.size
+        # anchored where it is in the bed plane; normally at the barrier's outer edge, not at the landing height:
+        # inside its range the barrier pushes the vertex up, and an anchor at the landing height would hold
+        # against that push, loaded in tension by the barrier itself (to capacity once a load has pressed the
+        # vertex deep into the range and then eased). Adhesion engages only once the thread lifts off.
+        p = x[idx].copy()
+        p[:, 2] = self.z0 + np.asarray(radius, dtype=float)[idx] + dhat
         self.a = np.concatenate([self.a, idx])
-        self.p = np.concatenate([self.p, x[idx]])
+        self.p = np.concatenate([self.p, p])
         self.k = np.concatenate([self.k, k_new])
         self.w = np.concatenate([self.w, np.zeros(m)])
         self.half_width = np.concatenate([self.half_width, np.full(m, a0)])
@@ -172,11 +182,14 @@ class BedBonds:
         f = np.asarray(f_n)[self.a]
         live = e < eta_freeze
         a = self.half_width.copy()
+        a_eq = math.sqrt(2.0) * R  # equilibrium half-width at a 90 degree contact angle, Hopper's own limit
         dt = h / substeps
         for _ in range(substeps):
             k1 = hopper_rate(a, R, gamma, e, f_n=f)
             k2 = hopper_rate(a + 0.5 * dt * k1, R, gamma, e, f_n=f)
-            a = np.where(live, a + dt * k2, a)
+            # the load term holds for a << R only; under the tens of millinewtons a compressed viscous thread
+            # presses into the bed it would run past the thread's own width, so the strip is capped at a_eq
+            a = np.where(live, np.minimum(a + dt * k2, a_eq), a)
         self.half_width = np.where(live, a, np.maximum(a, a_floor))
 
     def peel_energy(self, T_skin, T_freeze, T_bed):
@@ -204,6 +217,13 @@ class BedBonds:
         # hot_peel; once frozen, both modes count against the wetted area
         molten = np.asarray(T_skin)[self.a] >= T_freeze
         dt = np.where(molten, 0.0, dt)
+        # how close undamaged, mostly wetted anchors come to their capacity (elastic force over force at onset)
+        fresh = (self.D == 0.0) & (self.w >= 0.5)
+        if np.any(fresh):
+            self.peak_peel_use = max(self.peak_peel_use, float(np.max(
+                self.k[fresh] * np.maximum(dn[fresh], 0.0) / (self.sigma * A[fresh]))))
+            self.peak_shear_use = max(self.peak_shear_use, float(np.max(
+                self.k[fresh] * dt[fresh] / (self.tau * A[fresh]))))
         dm, d0, df = mixed_mode_bilinear(dn, dt, self.k, self.sigma * A, self.tau * A, G * A, G * A)
         live = np.ones(len(self), dtype=bool) if self.hot_peel else ~molten
         self.kappa = np.where(live, np.maximum(self.kappa, dm), self.kappa)
@@ -213,6 +233,7 @@ class BedBonds:
         gone = live & (kap >= df)
         n = int(np.count_nonzero(gone))
         if n:
+            self.broken_molten += int(np.count_nonzero(gone & molten))
             self._keep(~gone)
             self.broken += n
         return n

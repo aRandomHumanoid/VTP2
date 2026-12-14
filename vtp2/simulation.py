@@ -389,6 +389,9 @@ class VTPSimulation:
                     bed_anchors=len(self.bed) if self.bed is not None else 0,
                     bed_anchors_formed=self.bed.formed if self.bed is not None else 0,
                     bed_anchors_broken=self.bed.broken if self.bed is not None else 0,
+                    bed_anchors_broken_molten=self.bed.broken_molten if self.bed is not None else 0,
+                    bed_peak_peel_use=self.bed.peak_peel_use if self.bed is not None else 0.0,
+                    bed_peak_shear_use=self.bed.peak_shear_use if self.bed is not None else 0.0,
                     material_status=self.card.status)
 
     def manifest(self):
