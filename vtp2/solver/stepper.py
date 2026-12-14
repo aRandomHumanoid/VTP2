@@ -242,9 +242,16 @@ class Stepper:
         r = rod.vertex_radius() if rod.contact_radius is None else np.broadcast_to(
             np.asarray(rod.contact_radius, dtype=float), (rod.n,)).copy()
         if self.plane is not None:
-            # radii are lagged (volume conservation re-thickens compressed edges between steps); never let
-            # the radius used for bed contact start a step inside the barrier's singularity
-            r = np.minimum(r, x_n[:, 2] - self.plane.z0 - 0.1 * self.plane.dhat)
+            gap0 = x_n[:, 2] - self.plane.z0
+            if rod.contact_radius is None:
+                # radii are lagged (volume conservation re-thickens compressed edges between steps); never let
+                # the radius used for bed contact start a step inside the barrier's singularity
+                r = np.minimum(r, gap0 - 0.1 * self.plane.dhat)
+            else:
+                # a fixed contact radius does not change between steps, and the line search kept every gap
+                # positive, so lowering it each step would only let a steadily loaded vertex ratchet into the
+                # bed (0.1 dhat per step); guard only a start exactly on the bed and let the barrier stiffen
+                r = np.minimum(r, gap0 - 1e-6 * self.plane.dhat)
             self.plane.begin_step(x_n, r, self.h)
         self._r_plane = r
         sc = self.self_contact

@@ -1,3 +1,4 @@
+from .bed_bonds import BedBonds
 from .nozzle_collider import NozzleCollider
 from .plane import PlaneContact
 from .self_contact import SelfContact

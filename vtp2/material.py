@@ -46,6 +46,13 @@ class MaterialCard:
     tensile_strength: float = float("nan")  # Pa, bulk
     heal_time_fraction: float = 1.0         # full healing at this fraction of the longest relaxation time
     weld_strength_fraction: float = 0.6     # fraction of bulk strength a fully healed weld reaches
+    # bed adhesion (reports/Thread bed adhesion and deformation.md); interface properties of this material on a
+    # smooth PEI or glass bed. A thread anchors to the bed when its skin is at least tack_temperature.
+    bed_freeze_temperature: float = 423.15  # K, skin temperature below which wetting stops and the bond matures
+    bed_work_of_adhesion: float = 0.08      # J/m^2, peel energy of a freshly wetted contact
+    bed_peel_energy: float = 10.0           # J/m^2, peel energy once cooled to the bed temperature
+    bed_strength: float = 1e5               # Pa, peel and shear strength of the wetted contact area
+    bed_contact_width: float = 3e-5         # m, width of the strip a landed round thread touches
 
     @classmethod
     def load(cls, path):
@@ -72,7 +79,20 @@ class MaterialCard:
             tensile_strength=float(_v(d.get("tensile_strength", float("nan")))),
             heal_time_fraction=float(_v(d["contact"].get("heal_time_fraction", 1.0))),
             weld_strength_fraction=float(_v(d["contact"].get("weld_strength_fraction", 0.6))),
+            **{name: float(_v(d["contact"][key])) for name, key in (
+                ("bed_freeze_temperature", "bed_freeze_temperature"), ("bed_work_of_adhesion", "bed_work_of_adhesion"),
+                ("bed_peel_energy", "bed_peel_energy"), ("bed_strength", "bed_strength"),
+                ("bed_contact_width", "bed_contact_width")) if key in d["contact"]},
         )
+
+    def viscosity(self, T, chi=0.0):
+        """Zero-shear viscosity (Pa s) at temperature T and solid fraction chi, as the rod's relaxation uses it."""
+        return self.zero_shear_viscosity * self.shift_factor(T) * np.exp(self.chi_relax_beta * np.asarray(chi))
+
+    @property
+    def plane_strain_modulus(self):
+        """E* = E / (1 - nu^2) of the solidified rubber (E = 3 G_solid, nu = 1/2)."""
+        return 3.0 * self.G_solid / 0.75
 
     @property
     def zero_shear_viscosity(self):

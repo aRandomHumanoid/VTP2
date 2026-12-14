@@ -40,7 +40,14 @@ solidification:
     D: {value: 40.0, units: K, source: placeholder}
 
 contact:
-  tack_temperature: {value: 423.15, units: K, source: placeholder}
+  # A landed thread anchors to the bed (no slip) when its own skin is at least this hot; the bed never softens,
+  # so the gate is the thread's skin, not a mean with the bed (reports/Thread bed adhesion and deformation.md).
+  tack_temperature: {value: 423.15, units: K, source: "placeholder within 130-180 C: hard domains re-form near 145 C on cooling and dissolve near 185 C (Stribeck et al. 2019); never measured for bed contact"}
+  bed_freeze_temperature: {value: 423.15, units: K, source: "placeholder within 145-180 C: viscosity x100 near 155 C (Arrhenius), hard-domain ordering; ends wetting and starts bond maturation"}
+  bed_work_of_adhesion: {value: 0.08, units: J/m^2, source: "derived 0.05-0.10 (OWRK with generic polyurethane and polyimide surface energies, Accu Dyne); peel energy of a freshly wetted contact"}
+  bed_peel_energy: {value: 10.0, units: J/m^2, source: "placeholder within 1-100: Gent-Schultz amplification of the work of adhesion as the rubber cools; TPU tears smooth PEI; never measured"}
+  bed_strength: {value: 1.0e5, units: Pa, source: "placeholder within 0.01-4 MPa: squashed PLA/PP first layers average 10-130 kPa (a lower bound), 2.5-7.3 MPa intrinsic on PVA (Hirsch et al. 2025)"}
+  bed_contact_width: {value: 3.0e-5, units: m, source: "derived 25-70 um: frozen Hopper spreading width, floored at the rubber's JKR width; never measured"}
   # Strands weld when their interface temperature, the mean of the two skin temperatures, reaches this.
   weld_temperature: {value: 423.15, units: K, source: "placeholder within 130-170 C, bracketed by 85A TPU flow and hard-segment melting temperatures; never measured for TPU-TPU welds"}
   heal_time_fraction: {value: 1.0, source: "placeholder: full strength at one longest relaxation time (Wool); the evidence allows 0.03-1"}

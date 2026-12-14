@@ -3,8 +3,9 @@
 Order within a step (staggered coupling, one pass):
   1. material enters at the nozzle (insertion keeps every per-vertex array in step);
   2. relaxation times and the solid-mode modulus follow temperature and solid fraction (material card);
-  3. tack switches on for hot vertices near the bed; welds form between touching strands whose interface
-     (the mean of the two skins) is hot enough, hold from first contact, and grow necks and heal;
+  3. hot thread touching the bed anchors where it lands (no slip; cohesive capacity from the wetted contact strip,
+     damage updated after each solve); welds form between touching strands whose interface (the mean of the two
+     skins) is hot enough, hold from first contact, and grow necks and heal;
   4. the implicit mechanical step (Newton, intersection-free line search);
   5. the thermal step on the new geometry, with conduction through welds and into the bed;
   6. refinement of stretched edges, again keeping all per-vertex arrays in step.
@@ -23,12 +24,23 @@ import h5py
 import numpy as np
 
 from . import thermal as thermal_mod
-from .contact import NozzleCollider, PlaneContact, TubeContact as SelfContact
+from .contact import BedBonds, NozzleCollider, PlaneContact, TubeContact as SelfContact
+from .contact.bed_bonds import jkr_half_width
 from .material import MaterialCard
 from .nozzle import NozzleFeeder
 from .solver import Stepper
 from .active_set import prescribed_for_static, static_vertices
 from .welding import Welds
+from .contact.barrier import barrier_d1
+
+
+def _voronoi_lengths(x):
+    """Each vertex's share of thread length: half of each adjoining edge."""
+    el = np.linalg.norm(np.diff(x, axis=0), axis=1)
+    ell = np.zeros(x.shape[0])
+    ell[:-1] += 0.5 * el
+    ell[1:] += 0.5 * el
+    return ell
 
 
 @dataclass
@@ -50,9 +62,11 @@ class VTPConfig:
     h_contact: float = 2000.0          # W/m^2/K, weld and bed contact conductance (placeholder)
     weld_attach_stiffness: float | None = None  # N/m a weld has from first contact; None: carry the weight
                                                 # of 20 radii of thread within half the barrier range
-    max_pile_fraction: float | None = 0.5  # stop when thread laid earlier, under the nozzle, rises to within
-                                           # (1 - this) of the starting stand-off below the exit (the nozzle
-                                           # would bury itself in its pile); None disables the stop
+    pile_stop_diameters: float | None = 1.0  # stop when thread laid earlier lies under the nozzle face within this
+                                             # many thread diameters of the exit: the extrudate has no room left to
+                                             # leave and the nozzle buries itself in its pile; None disables the stop
+    pile_stop_time: float = 0.1        # s, and has stayed there this long: a moving nozzle passes over folds and
+                                       # leaves them behind, a buried one stays buried
     nozzle_collider: bool = True       # the nozzle tip (flat face and cone) keeps deposited thread out
     nozzle_tip_radius: float = 5e-4    # m, flat face at the exit (placeholder: about 1 mm across for a 0.4 mm nozzle)
     nozzle_cone_half_angle_deg: float = 45.0  # cone half-angle from the axis (placeholder; measure the nozzle)
@@ -60,8 +74,15 @@ class VTPConfig:
     nozzle_dhat_over_radius: float = 0.08     # nozzle barrier range / thread radius
     nozzle_exempt_over_radius: float = 2.8    # extrudate within this arc length of the exit is exempt; straight
                                               # extrudate must clear the stub (stub + 2 r + dhat)
-    k_adh: float = 0.0                 # tack well stiffness (N/m); 0 disables tack
+    k_adh: float = 0.0                 # tack well stiffness (N/m); 0 disables tack (bed anchors replace it)
     d_adh_over_radius: float = 0.05
+    bed_adhesion: bool = True          # hot thread anchors to the bed where it lands (cohesive anchors); False for a
+                                       # non-stick bed (glue stick, PTFE, UHMW-PE), which keeps plain friction
+    bed_roughness: float = 3e-7        # m, roughness the melt fills to wet the bed: 0.3 um smooth PEI or glass,
+                                       # about 20 um textured (powder-coated) PEI
+    bed_grow_width: bool = False       # grow each anchor's contact width by Hopper spreading (else the card's width)
+    bed_hot_peel: bool = True          # interfacial damage while the skin is molten; False treats a molten contact as
+                                       # unbreakable until it freezes (the two bracket the unknown)
     save_every: float = 0.01           # s, decimated history (100 Hz)
     checkpoint_minutes: float = 15.0
     active_set: bool = True
@@ -98,10 +119,28 @@ class VTPSimulation:
         kappa = self.sc.kappa_for_load(weight)
         self.sc.kappa = kappa
         self.sc.set_topology(self.rod.x, edge_len=self.h0)
-        self.plane = PlaneContact(z0=0.0, dhat=self.dhat, kappa=weight / self.dhat, mu=cfg.mu_bed, eps_v=1e-3)
+        # the bed carries the thread's viscous loads (tens of mN when anchored thread is compressed), not only its
+        # weight (uN): size its barrier so that its stiffness at a tenth of its range, kappa b''(0.1 dhat) with
+        # b''(0.1 dhat) = 121.6, matches the thread's own viscous axial stiffness over one edge and one step,
+        # 3 eta A / (h0 dt); a barrier sized for the weight alone closes to picometre gaps under such loads and
+        # stalls Newton
+        k_visc = 3.0 * self.card.zero_shear_viscosity * math.pi * r0**2 / (self.h0 * cfg.dt)
+        self.plane = PlaneContact(z0=0.0, dhat=self.dhat, kappa=max(weight / self.dhat, k_visc / 121.6),
+                                  mu=cfg.mu_bed, eps_v=1e-3)
         self.plane.k_adh = cfg.k_adh
         self.plane.d_adh = cfg.d_adh_over_radius * r0
         extras = [self.welds]
+        self.bed = None
+        if cfg.bed_adhesion:
+            card = self.card
+            self.bed = BedBonds(z0=self.plane.z0, sigma=card.bed_strength, W=card.bed_work_of_adhesion,
+                                G_mature=card.bed_peel_energy, roughness=cfg.bed_roughness,
+                                width=card.bed_contact_width, grow_width=cfg.bed_grow_width, hot_peel=cfg.bed_hot_peel)
+            # anchor stiffness: the thread's own viscous axial stiffness over one edge and one step, 3 eta A / (h0 dt),
+            # as M1's ties use (numerical conditioning; the cohesive law, not k, sets strength and toughness)
+            self._anchor_k_per_eta = 3.0 * math.pi * r0**2 / (self.h0 * cfg.dt)
+            self._jkr = jkr_half_width(card.bed_work_of_adhesion, r0, card.plane_strain_modulus)
+            extras.append(self.bed)
         self.collider = None
         if cfg.nozzle_collider:
             dhat_n = cfg.nozzle_dhat_over_radius * r0
@@ -121,6 +160,7 @@ class VTPSimulation:
         self.t = 0.0
         self.H_ref = float(nozzle.position(0.0)[2] - self.plane.z0)  # starting stand-off of the exit above the bed
         self.stopped = None
+        self._pile_since = None  # when the pile under the face last came within the stop distance
         self.birth = np.zeros(self.rod.n)
         self.frames = []
         self._last_ckpt = time.perf_counter()
@@ -130,6 +170,8 @@ class VTPSimulation:
     def _on_insert(self, n_old):
         self.thermal.insert_before_last(self.cfg.T_nozzle)
         self.welds.remap_insert_before_last(n_old)
+        if self.bed is not None:
+            self.bed.remap_insert_before_last(n_old)
         self.birth = np.insert(self.birth, n_old - 1, self.t)
 
     def _refine(self):
@@ -143,6 +185,8 @@ class VTPSimulation:
                 rod.split_edge(j)
                 self.thermal.split_edge(j)
                 self.welds.remap_split(j)
+                if self.bed is not None:
+                    self.bed.remap_split(j)
                 self.birth = np.insert(self.birth, j + 1, 0.5 * (self.birth[j] + self.birth[j + 1]))
                 count += 1
             else:
@@ -163,6 +207,8 @@ class VTPSimulation:
                 rod.merge_vertex(i)
                 self.thermal.merge_vertex(i)
                 self.welds.remap_merge(i, dx)
+                if self.bed is not None:
+                    self.bed.remap_merge(i)
                 self.birth = np.delete(self.birth, i)
                 count += 1
             else:
@@ -199,6 +245,21 @@ class VTPSimulation:
             self.welds.heal(h, np.where(Tp >= card.weld_temperature, np.clip(1.0 - cp, 0.0, 1.0) / aT, 0.0))
             # placeholder bond modulus: the solid modulus at the pair's solid fraction, floored for the melt
             self.welds.set_stiffness(3.0 * card.G_solid * np.maximum(cp, 0.01))
+        bed = self.bed
+        if bed is not None:
+            # hot thread touching the bed anchors where it is; anchors wet the bed and (optionally) spread
+            eta_v = card.viscosity(Ts, chi)
+            eligible = np.ones(rod.n, dtype=bool)
+            eligible[-2:] = False  # the clamped nozzle end
+            # bed contact by the barrier's own measure (the nominal contact radius, as for welds)
+            bed.detect(rod.x, r_contact, Ts, card.tack_temperature, self.dhat, self._anchor_k_per_eta * eta_v,
+                       eligible=eligible)
+            bed.wet(h, rod.x, r_contact, self.dhat, Ts, eta_v, card.surface_tension, card.bed_freeze_temperature)
+            if bed.grow_width:
+                ell_v = _voronoi_lengths(rod.x)
+                f_n = -self.plane.kappa * barrier_d1(self.plane.distances(rod.x, r_contact), self.plane.dhat) / ell_v
+                bed.spread(h, cfg.thread_radius, card.surface_tension, eta_v, f_n, Ts,
+                           100.0 * card.zero_shear_viscosity, self._jkr)
         if inserted:
             self.sc.set_topology(rod.x, edge_len=self.h0)
         self.static = np.zeros(rod.n, dtype=bool)
@@ -214,6 +275,9 @@ class VTPSimulation:
         if self.collider is not None:
             self.collider.begin_step(rod.x, axis=self.nozzle.direction(self.t + h))
         info = self.stepper.step(dofs, vals)
+        if bed is not None:
+            # damage from the converged openings (lagged: it takes effect in the next solve)
+            bed.update_damage(rod.x, _voronoi_lengths(rod.x), Ts, card.bed_freeze_temperature, cfg.T_bed)
         self.feeder.after_step(h)
         self.t += h
         # thermal step on the new geometry
@@ -239,30 +303,39 @@ class VTPSimulation:
     # ---------------------------------------------------------------- running and output
 
     def pile_clearance(self):
-        """Height of the exit above the top of thread laid earlier that lies under the nozzle: thread more than two
-        starting stand-offs back along the thread (not the falling extrudate), within the tip radius plus a thread
-        diameter of the nozzle axis. inf when there is none."""
-        x, r = self.rod.x, self.rod.vertex_radius()
+        """Height of the exit above the top of thread laid earlier that lies under the nozzle face: thread more than
+        two starting stand-offs back along the thread (not the falling extrudate) whose centreline is within the
+        face radius of the nozzle axis. Thread beside the face, under the cone, does not block the exit and can sit
+        higher than it, so it does not count. Thickness is the contact radius the nozzle barrier uses, not the
+        radius compressed thread swells to. inf when there is none."""
+        x, r = self.rod.x, np.full(self.rod.n, self.cfg.thread_radius)
         exit_ = x[-1]
         arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(x[::-1], axis=0), axis=1))])[::-1]
         d = self.nozzle.direction(self.t)
         rel = x - exit_
         radial = rel - (rel @ d)[:, None] * d[None, :]
-        under = (arc > 2.0 * self.H_ref) & (np.linalg.norm(radial, axis=1) <= self.cfg.nozzle_tip_radius + 2.0 * self.cfg.thread_radius)
+        under = (arc > 2.0 * self.H_ref) & (np.linalg.norm(radial, axis=1) <= self.cfg.nozzle_tip_radius)
         if not np.any(under):
             return np.inf
         return float(exit_[2] - np.max(x[under, 2] + r[under]))
 
     def pile_stop(self):
-        """The reason to stop when the pile under the nozzle leaves less than (1 - max_pile_fraction) of the starting
-        stand-off, else None."""
-        f = self.cfg.max_pile_fraction
-        if f is None:
+        """The reason to stop when thread laid earlier has lain under the nozzle face within pile_stop_diameters
+        thread diameters of the exit for at least pile_stop_time, else None."""
+        n = self.cfg.pile_stop_diameters
+        if n is None:
             return None
         c = self.pile_clearance()
-        if c < (1.0 - f) * self.H_ref:
-            return (f"the pile under the nozzle is {c * 1e3:.2f} mm below the exit, less than "
-                    f"{(1.0 - f):.0%} of the {self.H_ref * 1e3:.2f} mm stand-off")
+        D = 2.0 * self.cfg.thread_radius
+        if not c < n * D:
+            self._pile_since = None
+            return None
+        if self._pile_since is None:
+            self._pile_since = self.t
+        if self.t - self._pile_since >= self.cfg.pile_stop_time - 1e-12:
+            return (f"the pile under the nozzle face has stayed within {n:g} thread diameter{'s' if n != 1 else ''} "
+                    f"({n * D * 1e3:.2f} mm) of the exit for {(self.t - self._pile_since) * 1e3:.0f} ms; "
+                    f"now {c * 1e3:.2f} mm below it")
         return None
 
     def run(self, duration):
@@ -300,7 +373,8 @@ class VTPSimulation:
                     chi=self.thermal.chi.astype(f32), birth=self.birth.astype(f32),
                     radius=self.rod.vertex_radius().astype(f32),
                     speed=np.linalg.norm(self.rod.v, axis=1).astype(f32),
-                    weld_i=np.asarray(self.welds.i, dtype=np.int32), weld_j=np.asarray(self.welds.j, dtype=np.int32))
+                    weld_i=np.asarray(self.welds.i, dtype=np.int32), weld_j=np.asarray(self.welds.j, dtype=np.int32),
+                    bed_i=np.asarray(self.bed.a if self.bed is not None else [], dtype=np.int32))
 
     def summary(self, wall):
         hist = self.stepper.history
@@ -312,6 +386,9 @@ class VTPSimulation:
                     tolerated_overlaps_max=int(max((h_.tolerated_overlaps for h_ in hist), default=0)),
                     stopped=self.stopped,
                     steps_with_tolerated_overlaps=int(sum(h_.tolerated_overlaps > 0 for h_ in hist)),
+                    bed_anchors=len(self.bed) if self.bed is not None else 0,
+                    bed_anchors_formed=self.bed.formed if self.bed is not None else 0,
+                    bed_anchors_broken=self.bed.broken if self.bed is not None else 0,
                     material_status=self.card.status)
 
     def manifest(self):
@@ -337,6 +414,11 @@ class VTPSimulation:
             g["weld_neck_radius"] = self.welds.neck_radius
             g["weld_healing"] = self.welds.healing
             g["weld_capacity"] = self.welds.capacity
+            if self.bed is not None:
+                g["bed_i"] = self.bed.a
+                g["bed_damage"] = self.bed.D
+                g["bed_wetting"] = self.bed.w
+                g["bed_contact_width"] = self.bed.contact_width()
             hist = f.create_group("history")
             for k, fr in enumerate(self.frames):
                 s = hist.create_group(f"{k:06d}")
@@ -368,7 +450,7 @@ class VTPSimulation:
         ck = self.out.with_suffix(".ckpt.pkl")
         state = dict(t=self.t, rod=self.rod.__dict__, thermal=self.thermal, welds=self.welds.__dict__,
                      feeder=dict(s=self.feeder.s, t=self.feeder.t), birth=self.birth,
-                     plane_lam=self.plane.lam)
+                     plane_lam=self.plane.lam, bed=None if self.bed is None else self.bed.__dict__)
         tmp = ck.with_suffix(".tmp")
         with open(tmp, "wb") as fh:
             pickle.dump(state, fh)

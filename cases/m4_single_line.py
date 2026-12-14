@@ -34,8 +34,20 @@ def main():
     ap.add_argument("--material", type=str, default=str(ROOT / "materials" / "ninjaflex85a_placeholder.yaml"))
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=str, default=None)
+    ap.add_argument("--bed-adhesion", action=argparse.BooleanOptionalAction, default=True,
+                    help="hot thread anchors to the bed where it lands (--no-bed-adhesion: friction only, a non-stick bed)")
+    ap.add_argument("--bed-roughness", type=float, default=3e-7,
+                    help="m, roughness the melt fills to wet the bed: 3e-7 smooth PEI or glass, 2e-5 textured PEI")
+    ap.add_argument("--bed-grow-width", action="store_true", help="grow each anchor's contact width by Hopper spreading")
+    ap.add_argument("--bed-hot-peel", action=argparse.BooleanOptionalAction, default=True,
+                    help="let a molten contact peel (--no-bed-hot-peel: unbreakable until it freezes)")
+    ap.add_argument("--pile-stop-diameters", type=float, default=1.0,
+                    help="stop when thread laid earlier lies under the nozzle face within this many thread diameters "
+                         "of the exit; 0 disables")
     a = ap.parse_args()
-    cfg = VTPConfig(material=a.material, seed=a.seed)
+    cfg = VTPConfig(material=a.material, seed=a.seed, bed_adhesion=a.bed_adhesion, bed_roughness=a.bed_roughness,
+                    bed_grow_width=a.bed_grow_width, bed_hot_peel=a.bed_hot_peel,
+                    pile_stop_diameters=a.pile_stop_diameters if a.pile_stop_diameters > 0 else None)
     D = 2 * cfg.thread_radius
     H = a.hstar * D
     V = 0.0 if a.stationary else a.vstar * a.speed

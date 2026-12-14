@@ -34,7 +34,38 @@ def test_strand_on_the_bed_leaves_room():
 
 def test_pile_reaching_up_under_the_nozzle_stops_the_run():
     sim = _sim_with_strand_under_nozzle(0.6e-3)
-    assert abs(sim.pile_clearance() - (H - 0.6e-3 - R)) < 1e-9   # 0.65 mm, below half the 1.5 mm stand-off
+    assert abs(sim.pile_clearance() - (H - 0.6e-3 - R)) < 1e-9   # 0.65 mm: more than a thread diameter of room
+    assert sim.pile_stop() is None
+    sim = _sim_with_strand_under_nozzle(0.85e-3)
+    assert abs(sim.pile_clearance() - (H - 0.85e-3 - R)) < 1e-9  # 0.40 mm: less than a 0.5 mm thread diameter
+    assert sim.pile_stop() is None                                # not yet: a moving nozzle may pass over a fold
+    sim.t += 0.5 * sim.cfg.pile_stop_time
+    assert sim.pile_stop() is None
+    sim.t += 0.5 * sim.cfg.pile_stop_time
+    assert sim.pile_stop() is not None                            # still there after pile_stop_time: buried
+    sim.cfg.pile_stop_diameters = None
+    assert sim.pile_stop() is None
+
+
+def test_a_fold_that_passes_resets_the_clock():
+    sim = _sim_with_strand_under_nozzle(0.85e-3)
+    assert sim.pile_stop() is None
+    sim.t += 0.6 * sim.cfg.pile_stop_time
+    sim.rod.x[:81, 2] = R                                         # the fold is left behind: room again
+    assert sim.pile_stop() is None
+    sim.rod.x[:81, 2] = 0.85e-3
+    sim.t += 0.1 * sim.cfg.pile_stop_time
+    assert sim.pile_stop() is None                                # back: the clock restarts here
+    sim.t += 0.6 * sim.cfg.pile_stop_time
+    assert sim.pile_stop() is None                                # 1.3 x pile_stop_time after the first sighting
+    sim.t += 0.6 * sim.cfg.pile_stop_time
     assert sim.pile_stop() is not None
-    sim.cfg.max_pile_fraction = None
+
+
+def test_thread_beside_the_face_does_not_count():
+    """Old thread under the cone, just outside the face, may sit above the exit without blocking it."""
+    sim = _sim_with_strand_under_nozzle(R)
+    sim.rod.x[:81, 1] = 0.6e-3                   # the old strand runs 0.6 mm off the axis, beyond the 0.5 mm face
+    sim.rod.x[:81, 2] = 1.2e-3
+    assert sim.pile_clearance() == np.inf
     assert sim.pile_stop() is None
