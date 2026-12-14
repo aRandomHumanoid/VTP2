@@ -35,7 +35,7 @@ solidification:
   latent_heat: {value: 2.0e4, units: J/kg, source: "placeholder: small hard-segment ordering enthalpy"}
   nakamura:
     n: {value: 2.0, source: placeholder}
-    K_max: {value: 2.0, units: 1/s, source: placeholder}
+    K_max: {value: 0.01, units: 1/s, source: "placeholder at the upper end of 0.001-0.01 1/s: TPU hard-segment structuring takes 348-708 s at 120-195 C and crystallization starts after 1-5 min (reports/TPU melt relaxation and green strength.md); the earlier 2 1/s was 2-3 orders of magnitude too fast"}
     T_max: {value: 418.15, units: K, source: "placeholder: 145 C, where hard domains re-form on cooling at 20 K/min in a ~30 wt% hard-segment MDI/BD/PTHF TPU (Stribeck et al. 2019); faster strand cooling should push it lower"}
     D: {value: 40.0, units: K, source: placeholder}
 
@@ -48,6 +48,15 @@ contact:
   bed_peel_energy: {value: 10.0, units: J/m^2, source: "placeholder within 1-100: Gent-Schultz amplification of the work of adhesion as the rubber cools; TPU tears smooth PEI; never measured"}
   bed_strength: {value: 1.0e5, units: Pa, source: "placeholder within 0.01-4 MPa: squashed PLA/PP first layers average 10-130 kPa (a lower bound), 2.5-7.3 MPa intrinsic on PVA (Hirsch et al. 2025)"}
   bed_contact_width: {value: 3.0e-5, units: m, source: "derived 25-70 um: frozen Hopper spreading width, floored at the rubber's JKR width; never measured"}
+  # Pulled while molten, a bed contact peels or strings by the stress rule of reports/TPU melt relaxation and green
+  # strength.md; this energy decides which. Best guess, unmeasured: surface energies give only 0.05-0.10 and miss
+  # urethane N-H hydrogen bonding to PEI imide or glass silanol; molten hot melts separate cohesively; TPU strings
+  # on travel moves while freshly squashed first-layer lines (contacts ~10x wider, which favours peeling) stay put,
+  # which under the rule needs G0 of order 1 J/m^2 or more. Bracket 0.3-3.
+  bed_fresh_adhesion_energy: {value: 1.0, units: J/m^2, source: "best guess within 0.3-3 (reasoning above); a filmed lift-off test on the printer would measure it"}
+  # Pulled while hot, a weld peels along its interface or draws; the interface energy rises from the work of
+  # cohesion 2 gamma toward this value as the interface heals (Wool, energy ~ D_h^2).
+  weld_healed_energy: {value: 20.0, units: J/m^2, source: "best guess within 9-29: debonding work of molten copolyester hot melts at 140-180 C and about 6 1/s (Misiak et al. 2025); TPU unmeasured"}
   # Strands weld when their interface temperature, the mean of the two skin temperatures, reaches this.
   weld_temperature: {value: 423.15, units: K, source: "placeholder within 130-170 C, bracketed by 85A TPU flow and hard-segment melting temperatures; never measured for TPU-TPU welds"}
   heal_time_fraction: {value: 1.0, source: "placeholder: full strength at one longest relaxation time (Wool); the evidence allows 0.03-1"}

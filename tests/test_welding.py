@@ -135,3 +135,76 @@ def test_tack_well_pulls_hot_vertex_down():
     r = np.full(2, 1e-4)
     g, _ = plane.gradient_hessian(x, r)
     assert g[2] > 0 and g[5] == 0  # energy rises with height: the hot vertex is pulled down
+
+
+# ---------------------------------------------------------------- hot welds: peel or draw
+
+def _card():
+    from pathlib import Path
+    from vtp2.material import MaterialCard
+    return MaterialCard.load(Path(__file__).resolve().parents[1] / "materials" / "ninjaflex85a_placeholder.yaml")
+
+
+def _one_weld(te, k=5e4, a=2.5e-4):
+    """Two vertices welded with centres 2a apart along z; te sets the degree of healing (t_full = 1 s)."""
+    w = Welds(t_full=1.0)
+    w.i, w.j = np.array([1]), np.array([0])
+    w.r = np.array([[0.0, 0.0, 2 * a]])
+    w.theta, w.a, w.k, w.te = np.array([1e-3]), np.array([a]), np.array([k]), np.array([te])
+    w.set_failure(W_coh=0.06, G_heal=20.0, a_floor=1.5e-5)
+    x = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2 * a]])
+    return w, x
+
+
+def test_welds_stay_permanent_without_failure_parameters():
+    w, x = _one_weld(te=0.0)
+    w.failure = None
+    assert w.update_failure(x + np.array([[0, 0, 0], [0, 0, 1e-3]]), np.full(2, 480.0), 423.15, np.ones(2),
+                            _card().melt_moduli) == 0 and len(w) == 1
+
+
+def test_a_healed_hot_weld_draws_a_string_and_lets_go():
+    c = _card()
+    w, x0 = _one_weld(te=1.0)                       # fully healed: Gamma about 20 J/m^2 (1 + tan d)
+    T, rate = np.full(2, 483.15), np.ones(2)
+    for k in range(1, 6000):
+        if not len(w):
+            break
+        x = x0.copy(); x[1, 2] += 1e-6 * k
+        w.update_failure(x, T, 423.15, rate, c.melt_moduli)
+        if len(w):
+            assert w.mode[0] == 2 and w.D[0] == 0.0
+    assert not len(w) and w.drawn_off == 1 and w.peeled == 0
+
+
+def test_a_fresh_weld_on_a_cooler_strand_peels_when_pulled_fast():
+    c = _card()
+    w, x0 = _one_weld(te=0.0)                       # unhealed: Gamma ~ 2 gamma (1 + tan d)
+    T, rate = np.array([400.0, 470.0]), np.full(2, 100.0)   # interface 162 C, pulled at 100/s
+    for k in range(1, 3000):
+        if not len(w):
+            break
+        x = x0.copy(); x[1, 2] += 1e-7 * k
+        w.update_failure(x, T, 423.15, rate, c.melt_moduli)
+        if len(w):
+            assert w.mode[0] == 1
+    assert not len(w) and w.peeled == 1
+
+
+def test_cool_welds_never_fail():
+    w, x0 = _one_weld(te=0.0)
+    x = x0.copy(); x[1, 2] += 1e-3
+    assert w.update_failure(x, np.full(2, 400.0), 423.15, np.full(2, 100.0), _card().melt_moduli) == 0
+    assert len(w) == 1 and w.D[0] == 0.0
+
+
+def test_a_damaged_weld_tie_softens_consistently():
+    rng = np.random.default_rng(4)
+    w, x = _one_weld(te=0.0)
+    w._ensure_state(); w.D[:] = 0.6
+    x = x + 1e-6 * rng.standard_normal(x.shape)
+    g, H = w.gradient_hessian(x)
+    d = rng.standard_normal(x.shape); eps = 1e-9
+    fd = (w.energy(x + eps * d) - w.energy(x - eps * d)) / (2 * eps)
+    assert fd == pytest.approx(g @ d.ravel(), rel=1e-5)
+    assert H[2, 2] == pytest.approx(0.4 * 5e4)

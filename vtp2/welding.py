@@ -25,8 +25,23 @@ The model follows reports/Strand weld strength vs temperature.md:
   temperature, t_e = integral of dt / a_T(T_interface), accumulated by the driver while the interface is
   above T_weld (Yang-Pitchumani). The degree of healing is D_h = min(1, (t_e / t_full)^(1/4)).
 * Strength. Each weld carries a capacity f_max = strength * D_h * neck area, where strength is the bulk
-  tensile strength times the fraction FFF welds reach (40-85%). It is not used to break welds during
-  deposition: welds are permanent (failure is for the virtual peel test, not built yet).
+  tensile strength times the fraction FFF welds reach (40-85%). A weld whose interface has cooled below
+  T_weld is permanent (failure of set welds is for the virtual peel test, not built yet).
+* Pulled apart while hot (enable with set_failure), a weld gives way like a molten bed contact
+  (reports/TPU melt relaxation and green strength.md): it peels along its interface or the melt yields and
+  draws a string, whichever needs the smaller stress. Both sides are the same melt, so the interface is weak
+  only until it heals: its fracture energy rises from the work of cohesion 2 gamma toward the debonding energy
+  of a healed molten neck as D_h^2 (Wool: strength ~ D_h, energy ~ D_h^2),
+
+      G_int = W_coh + (G_heal - W_coh) D_h^2,   Gamma = G_int (1 + k_phi tan delta),
+      s_int = sqrt(3 G' Gamma / a_c),   s_coh = |G*|,
+
+  with the melt's moduli at the interface temperature and at k_omega times the faster stretch rate of the two
+  vertices, and a_c the contact radius (the neck radius, never below a floor set by the instant contact).
+  PEEL: lagged bilinear damage on the separating opening with strength s_int and energy Gamma. DRAW: the tie
+  force along the contact normal is capped at s_coh times the contact area by lengthening the rest offset (the
+  string), released once ln(1 + S / a_c) reaches eps_s. A hot strand on a hot strand heals in milliseconds
+  and draws; a hot strand landing on a cooler one forms a barely healed interface that can peel.
 """
 from __future__ import annotations
 
@@ -42,7 +57,8 @@ def pokluda_rate(theta, gamma, a, mu):
     return gamma / (a * mu) * num / np.maximum(den, 1e-300)
 
 
-_PER_WELD = ("i", "j", "r", "theta", "a", "k", "te")
+_PER_WELD = ("i", "j", "r", "theta", "a", "k", "te", "D", "kappa", "mode", "S")
+UNDECIDED, PEEL, DRAW = 0, 1, 2
 
 
 class Welds:
@@ -60,6 +76,20 @@ class Welds:
         self.k_attach = float(k_attach)  # N/m, stiffness from first contact
         self.t_full = float(t_full)      # s, equivalent time to full healing
         self.strength = float(strength)  # Pa, achievable weld strength (fraction of bulk times bulk)
+        self.D = np.zeros(0)            # damage of a peeling weld, frozen within a step
+        self.kappa = np.zeros(0)        # m, largest separating opening reached
+        self.mode = np.zeros(0, dtype=np.int8)
+        self.S = np.zeros(0)            # m, string drawn between the strands
+        self.failure = None             # hot-weld failure parameters (set_failure); None: permanent welds
+        self.peeled = 0
+        self.drawn_off = 0
+
+    def set_failure(self, W_coh, G_heal, k_phi=1.0, k_omega=1.0, eps_s=3.0, band=1.2, a_floor=1.5e-5):
+        """Let hot welds give way by peeling or drawing (module docstring). W_coh: fracture energy of a fresh,
+        unhealed interface (2 gamma); G_heal: of a healed molten neck at printing rates (J/m^2); a_floor: the
+        smallest contact radius (the instant contact, before the neck grows)."""
+        self.failure = dict(W_coh=float(W_coh), G_heal=float(G_heal), k_phi=float(k_phi), k_omega=float(k_omega),
+                            eps_s=float(eps_s), band=float(band), a_floor=float(a_floor))
 
     def __len__(self):
         return self.i.size
@@ -139,6 +169,10 @@ class Welds:
         self.a = np.concatenate([self.a, 0.5 * (radius[p] + radius[q])])
         self.k = np.concatenate([self.k, np.full(m, self.k_attach)])
         self.te = np.concatenate([self.te, np.zeros(m)])
+        self.D = np.concatenate([self.D, np.zeros(m)])
+        self.kappa = np.concatenate([self.kappa, np.zeros(m)])
+        self.mode = np.concatenate([self.mode, np.full(m, UNDECIDED, dtype=np.int8)])
+        self.S = np.concatenate([self.S, np.zeros(m)])
         return m
 
     def grow(self, h, gamma, mu_pair, substeps=10):
@@ -166,20 +200,87 @@ class Welds:
             bond = self.k_scale * modulus_pair * self.neck_area / np.maximum(self.L0, 1e-12)
             self.k = np.maximum(bond, self.k_attach)
 
+    def update_failure(self, x, T_skin, T_weld, rate, moduli):
+        """After a converged step, for hot welds (interface at or above T_weld): pick PEEL or DRAW by the stress
+        rule, grow damage of peeling welds, let drawing welds yield and lengthen their strings, and remove welds
+        that have let go. rate: the thread's stretch rate per vertex (1/s); moduli(T, omega) -> (G', G'').
+        Returns the number removed. Does nothing unless set_failure was called."""
+        p = self.failure
+        if p is None or not len(self):
+            return 0
+        self._ensure_state()
+        T = np.asarray(T_skin, dtype=float)
+        Ti = 0.5 * (T[self.i] + T[self.j])
+        hot = Ti >= T_weld
+        if not np.any(hot):
+            return 0
+        L = np.maximum(self.L0, 1e-12)
+        n = self.r / L[:, None]                                      # contact normal at formation
+        d = x[self.i] - x[self.j]
+        dn = np.einsum("ij,ij->i", d, n) - L                         # separating opening
+        a_c = np.maximum(self.neck_radius, p["a_floor"])
+        A = np.pi * a_c**2
+        r_w = np.maximum(np.maximum(np.abs(np.asarray(rate))[self.i], np.abs(np.asarray(rate))[self.j]), 0.1)
+        Gp, Gpp = moduli(Ti, p["k_omega"] * r_w)
+        Gp = np.maximum(Gp, 1e-30)
+        G_int = p["W_coh"] + (p["G_heal"] - p["W_coh"]) * self.healing**2
+        Gamma = G_int * (1.0 + p["k_phi"] * Gpp / Gp)
+        s_int = np.sqrt(3.0 * Gp * Gamma / a_c)
+        s_coh = np.hypot(Gp, Gpp)
+        ratio = s_int / np.maximum(s_coh, 1e-30)
+        pick = np.where(ratio < 1.0, PEEL, DRAW)
+        latched = np.where(ratio < 1.0 / p["band"], PEEL, np.where(ratio > p["band"], DRAW, self.mode))
+        self.mode = np.where(hot, np.where(self.mode == UNDECIDED, pick, latched), self.mode).astype(np.int8)
+        peel = hot & (self.mode == PEEL)
+        draw = hot & (self.mode == DRAW)
+        stiff = np.maximum((1.0 - self.D) * self.k, 1e-30)
+        # drawing: the neck yields at s_coh; the rest offset lengthens by the opening beyond the yield force
+        excess = np.where(draw, np.maximum(np.maximum(dn, 0.0) - s_coh * A / stiff, 0.0), 0.0)
+        self.r = self.r + excess[:, None] * n
+        self.S = self.S + excess
+        released = draw & (np.log1p(self.S / a_c) >= p["eps_s"])
+        # peeling: isotropic bilinear damage on the separating opening, strength s_int, energy Gamma
+        d0 = s_int * A / np.maximum(self.k, 1e-30)
+        df = np.maximum(2.0 * Gamma / np.maximum(s_int, 1e-30), d0 * (1.0 + 1e-9))
+        self.kappa = np.where(peel, np.maximum(self.kappa, np.maximum(dn, 0.0)), self.kappa)
+        kap = self.kappa
+        D_new = np.where(kap > d0, df * (kap - d0) / np.maximum(kap * (df - d0), 1e-300), 0.0)
+        self.D = np.where(peel, np.maximum(self.D, np.clip(D_new, 0.0, 1.0)), self.D)
+        peeled = peel & (kap >= df)
+        gone = peeled | released
+        m = int(np.count_nonzero(gone))
+        if m:
+            self.peeled += int(np.count_nonzero(peeled))
+            self.drawn_off += int(np.count_nonzero(released))
+            self._keep(~gone)
+        return m
+
     # ---------------------------------------------------------------- bond mechanics
+
+    def _ensure_state(self):
+        """Give welds assembled by hand (arrays set directly) zero damage and no string."""
+        m = len(self)
+        if self.D.shape != (m,):
+            self.D, self.kappa, self.S = np.zeros(m), np.zeros(m), np.zeros(m)
+            self.mode = np.full(m, UNDECIDED, dtype=np.int8)
+
+    def _k_eff(self):
+        self._ensure_state()
+        return (1.0 - self.D) * self.k
 
     def energy(self, x):
         if len(self) == 0:
             return 0.0
         e = (x[self.i] - x[self.j]) - self.r
-        return 0.5 * float(np.sum(self.k * np.sum(e * e, axis=1)))
+        return 0.5 * float(np.sum(self._k_eff() * np.sum(e * e, axis=1)))
 
     def gradient_hessian(self, x):
         n = x.shape[0]
         g = np.zeros((n, 3))
         if len(self) == 0:
             return g.ravel(), sp.csr_matrix((3 * n, 3 * n))
-        f = self.k[:, None] * ((x[self.i] - x[self.j]) - self.r)
+        k_eff = self._k_eff()
+        f = k_eff[:, None] * ((x[self.i] - x[self.j]) - self.r)
         np.add.at(g, self.i, f)
         np.add.at(g, self.j, -f)
         # constant Hessian: k I3 on the (i, i) and (j, j) blocks, -k I3 on (i, j) and (j, i)
@@ -187,13 +288,14 @@ class Welds:
         for a, b, sgn in ((self.i, self.i, 1.0), (self.j, self.j, 1.0), (self.i, self.j, -1.0), (self.j, self.i, -1.0)):
             rows.append((3 * a[:, None] + np.arange(3)[None, :]).ravel())
             cols.append((3 * b[:, None] + np.arange(3)[None, :]).ravel())
-            vals.append(np.repeat(sgn * self.k, 3))
+            vals.append(np.repeat(sgn * k_eff, 3))
         H = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(3 * n, 3 * n))
         return g.ravel(), H
 
     # ---------------------------------------------------------------- index maintenance
 
     def _keep(self, mask):
+        self._ensure_state()
         for name in _PER_WELD:
             setattr(self, name, getattr(self, name)[mask])
 

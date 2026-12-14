@@ -19,9 +19,9 @@ def _line(n=10, z=R + 0.5 * DHAT):
     return np.stack([s, np.zeros(n), np.full(n, z)], axis=1)
 
 
-def _one_bond(k=100.0, w=1.0, sigma=1e5, W=0.08, G=10.0, hot_peel=True):
+def _one_bond(k=100.0, w=1.0, sigma=1e5, W=0.08, G=10.0, molten="peel"):
     """One anchor; returns it and its anchor point (the vertex at the barrier's outer edge, unloaded)."""
-    b = BedBonds(sigma=sigma, W=W, G_mature=G, width=3e-5, hot_peel=hot_peel)
+    b = BedBonds(sigma=sigma, W=W, G_mature=G, width=3e-5, molten=molten)
     x = _line(1)
     b.detect(x, np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, k)
     b.w[:] = w
@@ -126,7 +126,7 @@ def test_pushing_in_never_damages_and_a_molten_contact_can_be_made_unbreakable()
     b, x = _one_bond(k=100.0)
     b.update_damage(x + np.array([0, 0, -1e-3]), np.full(1, 5e-5), np.full(1, T_BED), T_FREEZE, T_BED)
     assert b.D[0] == 0.0
-    b, x = _one_bond(k=100.0, hot_peel=False)
+    b, x = _one_bond(k=100.0, molten="hold")
     b.update_damage(x + np.array([0, 0, 1e-3]), np.full(1, 5e-5), np.full(1, 480.0), T_FREEZE, T_BED)
     assert len(b) == 1 and b.D[0] == 0.0             # molten: holds
     b.update_damage(x + np.array([0, 0, 1e-3]), np.full(1, 5e-5), np.full(1, T_BED), T_FREEZE, T_BED)
@@ -193,6 +193,86 @@ def test_a_heavy_load_never_spreads_the_contact_past_its_equilibrium_width():
     for _ in range(200):                              # 400 N/m: a compressed viscous thread pressing into the bed
         b.spread(1e-3, R, 0.03, np.full(1, 3.7e3), np.full(1, 400.0), np.full(1, 480.0), 3.7e5, 1.5e-5)
     assert b.half_width[0] == pytest.approx(np.sqrt(2.0) * R)
+
+
+def _card():
+    from vtp2.material import MaterialCard
+    return MaterialCard.load(ROOT / "materials" / "ninjaflex85a_placeholder.yaml")
+
+
+def test_melt_moduli_have_the_maxwell_limits():
+    c = _card()
+    Gp, Gpp = c.melt_moduli(np.array([483.15]), np.array([1e-4]))
+    assert Gpp[0] == pytest.approx(c.zero_shear_viscosity * 1e-4, rel=1e-3)   # viscous: G'' = eta0 omega
+    assert Gp[0] < 1e-3 * Gpp[0]
+    Gp, _ = c.melt_moduli(np.array([483.15]), np.array([1e7]))
+    assert Gp[0] == pytest.approx(np.sum(c.prony_G), rel=1e-3)                # elastic plateau
+
+
+def _switch_temperature(rate, G0=0.08):
+    """Skin temperature (C) where s_int = s_coh for one wetted anchor (bisection)."""
+    c = _card()
+    b = BedBonds(W=G0, width=3e-5)
+    b.detect(_line(1), np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, 100.0)
+    lo, hi = 380.0, 560.0                              # K: peels when cool, draws when hot
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        s_int, s_coh, _ = b.mode_stresses(np.full(1, mid), np.full(1, rate), c.melt_moduli)
+        lo, hi = (mid, hi) if s_int[0] < s_coh[0] else (lo, mid)
+    return 0.5 * (lo + hi) - 273.15
+
+
+@pytest.mark.parametrize("rate,T_report", [(1.0, 170.0), (10.0, 200.0), (100.0, 233.0)])
+def test_the_mode_switch_sits_where_the_report_puts_it(rate, T_report):
+    """reports/TPU melt relaxation and green strength.md, Table 2, G0 = 0.08 J/m^2, a = 15 um, card spectrum."""
+    assert _switch_temperature(rate) == pytest.approx(T_report, abs=4.0)
+
+
+def test_hot_slow_contacts_draw_and_cool_fast_ones_peel():
+    c = _card()
+    for T, rate, expect in ((483.15, 1.0, 2), (428.15, 100.0, 1)):          # 210 C at 1/s; 155 C at 100/s
+        b = BedBonds(W=0.08, width=3e-5)
+        b.detect(_line(1), np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, 5e4)
+        b.w[:] = 1.0
+        b.update_damage(b.p.copy(), np.full(1, 5e-5), np.full(1, T), T_FREEZE, T_BED, rate=np.full(1, rate),
+                        moduli=c.melt_moduli)
+        assert b.mode[0] == expect
+
+
+def test_a_drawing_anchor_yields_at_the_melt_stress_and_lets_go_after_its_string():
+    c = _card()
+    b = BedBonds(W=0.08, width=3e-5, eps_s=3.0)
+    b.detect(_line(1), np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, 5e4)
+    b.w[:] = 1.0
+    ell, T, rate = np.full(1, 5e-5), np.full(1, 483.15), np.full(1, 1.0)
+    _, s_coh, _ = b.mode_stresses(T, rate, c.melt_moduli)
+    cap = s_coh[0] * b.area(ell)[0]
+    z = b.p[0, 2]
+    a_half = 1.5e-5
+    for k in range(1, 4000):
+        x = np.array([[b.p[0, 0], 0.0, z + 1e-6 * k]]) if len(b) else None
+        if x is None:
+            break
+        b.update_damage(x, ell, T, T_FREEZE, T_BED, rate=rate, moduli=c.melt_moduli)
+        if len(b):
+            assert b.mode[0] == 2 and b.D[0] == 0.0
+            assert b.forces(x)[0][0] <= cap * (1 + 1e-9)          # never more than the melt's yield force
+            last_S = b.S[0]
+    assert not len(b) and b.drawn_off == 1 and b.broken_molten == 0
+    assert np.log1p(last_S / a_half) == pytest.approx(3.0, abs=0.02)   # released at a Hencky strain of 3
+
+
+def test_the_mode_is_latched_inside_its_band():
+    b = BedBonds(W=0.08, width=3e-5, band=1.2)
+    b.detect(_line(1), np.full(1, R), np.full(1, 480.0), T_TACK, DHAT, 5e4)
+    b.w[:] = 1.0
+    for ratio, expect in ((0.5, 1), (1.1, 1), (1.3, 2), (0.9, 2), (0.7, 1)):
+        fake = lambda T, w, r=ratio: (np.full(1, 1e3), np.full(1, 1e3))  # tan d = 1, |G*| = 1414 Pa
+        s_int0 = np.sqrt(3 * 1e3 * 0.08 * 2 / 1.5e-5)
+        b.W = 0.08 * (ratio * np.hypot(1e3, 1e3) / s_int0) ** 2           # tune G0 so s_int / s_coh = ratio
+        b.update_damage(b.p.copy(), np.full(1, 5e-5), np.full(1, 483.15), T_FREEZE, T_BED, rate=np.ones(1),
+                        moduli=fake)
+        assert b.mode[0] == expect
 
 
 def test_remeshing_keeps_anchors_on_their_vertices():

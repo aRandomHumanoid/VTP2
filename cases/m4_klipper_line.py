@@ -10,7 +10,7 @@ VTP simulation from the moment extrusion starts at X50 Y50.
 
 Usage:
     python cases/m4_klipper_line.py --program line --time 1.0
-    python cases/m4_klipper_line.py --program liftoff --time 1.2 --no-bed-hot-peel
+    python cases/m4_klipper_line.py --program liftoff --time 1.1 --bed-molten hold
 """
 from __future__ import annotations
 
@@ -71,16 +71,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--program", choices=["line", "liftoff"], default="line")
     ap.add_argument("--time", type=float, default=1.0)
-    ap.add_argument("--bed-hot-peel", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--bed-molten", choices=["mode", "peel", "hold"], default="mode")
+    ap.add_argument("--bed-g0", type=float, default=None, help="fresh-contact adhesion energy G0, J/m^2 (default: card)")
     ap.add_argument("--material", type=str, default=str(ROOT / "materials" / "ninjaflex85a_placeholder.yaml"))
     ap.add_argument("--out", type=str, default=None)
     a = ap.parse_args()
     nz, t0, (t, x, y, z, e, Q) = build_nozzle(a.program)
     nozzle = SINozzle(nz, t0, a.program)
-    cfg = VTPConfig(material=a.material, bed_hot_peel=a.bed_hot_peel)
+    cfg = VTPConfig(material=a.material, bed_molten=a.bed_molten, bed_g0=a.bed_g0)
     C_max = max(nozzle.exit_speed(s) for s in np.linspace(0.0, a.time, 400))
     cfg.dt = min(cfg.dt, cfg.h0_over_radius * cfg.thread_radius / (2.0 * max(C_max, 1e-6)))
-    tag = f"{a.program}_{'hotpeel' if a.bed_hot_peel else 'nohotpeel'}"
+    tag = f"{a.program}_{a.bed_molten}" + (f"_g{a.bed_g0:g}" if a.bed_g0 is not None else "")
     out = Path(a.out) if a.out else ROOT / "runs" / "klipper_line" / f"{tag}.h5"
     sim = VTPSimulation(cfg, nozzle, out=out)
     p0 = nozzle.position(0.0) * 1e3

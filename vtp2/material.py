@@ -53,6 +53,8 @@ class MaterialCard:
     bed_peel_energy: float = 10.0           # J/m^2, peel energy once cooled to the bed temperature
     bed_strength: float = 1e5               # Pa, peel and shear strength of the wetted contact area
     bed_contact_width: float = 3e-5         # m, width of the strip a landed round thread touches
+    bed_fresh_adhesion_energy: float = 1.0  # J/m^2, G0 of a fresh wetted bed contact, which picks peel or string
+    weld_healed_energy: float = 20.0        # J/m^2, debonding energy of a healed molten weld neck at printing rates
 
     @classmethod
     def load(cls, path):
@@ -82,12 +84,23 @@ class MaterialCard:
             **{name: float(_v(d["contact"][key])) for name, key in (
                 ("bed_freeze_temperature", "bed_freeze_temperature"), ("bed_work_of_adhesion", "bed_work_of_adhesion"),
                 ("bed_peel_energy", "bed_peel_energy"), ("bed_strength", "bed_strength"),
-                ("bed_contact_width", "bed_contact_width")) if key in d["contact"]},
+                ("bed_contact_width", "bed_contact_width"), ("bed_fresh_adhesion_energy", "bed_fresh_adhesion_energy"),
+                ("weld_healed_energy", "weld_healed_energy")) if key in d["contact"]},
         )
 
     def viscosity(self, T, chi=0.0):
         """Zero-shear viscosity (Pa s) at temperature T and solid fraction chi, as the rod's relaxation uses it."""
         return self.zero_shear_viscosity * self.shift_factor(T) * np.exp(self.chi_relax_beta * np.asarray(chi))
+
+    def melt_moduli(self, T, omega):
+        """Storage and loss moduli G', G'' (Pa) of the melt from the Prony modes alone (no solid fraction) at
+        temperature T and angular frequency omega (arrays of one shape)."""
+        T = np.atleast_1d(np.asarray(T, dtype=float))
+        w = np.broadcast_to(np.asarray(omega, dtype=float), T.shape)
+        lam = self.shift_factor(T)[:, None] * self.prony_lambda[None, :]
+        xk = w[:, None] * lam
+        d = 1.0 + xk * xk
+        return (np.sum(self.prony_G * xk * xk / d, axis=1), np.sum(self.prony_G * xk / d, axis=1))
 
     @property
     def plane_strain_modulus(self):

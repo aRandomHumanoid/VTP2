@@ -25,13 +25,24 @@ import numpy as np
 
 from . import thermal as thermal_mod
 from .contact import BedBonds, NozzleCollider, PlaneContact, TubeContact as SelfContact
-from .contact.bed_bonds import jkr_half_width
+from .contact.bed_bonds import DRAW, jkr_half_width
 from .material import MaterialCard
 from .nozzle import NozzleFeeder
 from .solver import Stepper
 from .active_set import prescribed_for_static, static_vertices
 from .welding import Welds
 from .contact.barrier import barrier_d1
+
+
+def _stretch_rates(x, v):
+    """Per vertex, the larger magnitude of the axial stretch rates (1/s) of its adjoining edges."""
+    e = np.diff(x, axis=0)
+    L2 = np.maximum(np.sum(e * e, axis=1), 1e-300)
+    rate = np.abs(np.sum(np.diff(v, axis=0) * e, axis=1)) / L2
+    out = np.zeros(x.shape[0])
+    out[:-1] = rate
+    out[1:] = np.maximum(out[1:], rate)
+    return out
 
 
 def _voronoi_lengths(x):
@@ -81,14 +92,26 @@ class VTPConfig:
     bed_roughness: float = 3e-7        # m, roughness the melt fills to wet the bed: 0.3 um smooth PEI or glass,
                                        # about 20 um textured (powder-coated) PEI
     bed_grow_width: bool = False       # grow each anchor's contact width by Hopper spreading (else the card's width)
-    bed_hot_peel: bool = True          # interfacial damage while the skin is molten; False treats a molten contact as
-                                       # unbreakable until it freezes (the two bracket the unknown)
+    bed_molten: str = "mode"           # how a molten contact gives way when pulled: "mode" peels or draws a string,
+                                       # whichever needs less stress (reports/TPU melt relaxation and green
+                                       # strength.md); "peel" always peels (W, card strength); "hold" never fails
+                                       # until the skin freezes
+    bed_g0: float | None = None        # J/m^2, fresh-contact adhesion energy G0; None: the card's best guess.
+                                       # Unmeasured and the deciding number
+    weld_failure: bool = True          # hot welds peel or draw by the same stress rule; False: welds are permanent
+    bed_dissipation_factor: float = 1.0  # k_phi in Gamma = G0 (1 + k_phi tan delta)
+    bed_rate_factor: float = 1.0       # k_omega, contact frequency over the thread's stretch rate
+    bed_string_strain: float = 3.0     # Hencky strain at which a drawn string lets go (about 0.3 mm)
     save_every: float = 0.01           # s, decimated history (100 Hz)
     checkpoint_minutes: float = 15.0
     active_set: bool = True
     static_chi: float = 0.95           # solid fraction above which thread may turn static
     static_speed: float = 1e-4         # m/s
     static_reach_over_radius: float = 8.0  # keep thread within this distance of moving material dynamic
+    static_settled: bool = True        # also freeze settled laid thread: held by an intact bed anchor, skin below the
+                                       # bed freeze temperature, slow for static_settle_time (a slowly solidifying melt
+                                       # never reaches static_chi within a print)
+    static_settle_time: float = 0.05   # s, how long a vertex must have been at rest before it may freeze
     seed: int = 0
 
 
@@ -115,6 +138,12 @@ class VTPSimulation:
         k_attach = cfg.weld_attach_stiffness if cfg.weld_attach_stiffness is not None else weight / (0.5 * self.dhat)
         self.welds = Welds(exclude=int(math.ceil(math.pi * r0 / self.h0)) + 2, k_attach=k_attach,
                            t_full=self.card.weld_full_heal_time, strength=self.card.weld_strength)
+        if cfg.weld_failure:
+            # a fresh TPU-TPU interface costs the work of cohesion 2 gamma, a healed molten neck about
+            # weld_healed_energy; the instant contact is at least as wide as the bed's (rubber JKR) strip
+            self.welds.set_failure(W_coh=2.0 * self.card.surface_tension, G_heal=self.card.weld_healed_energy,
+                                   k_phi=cfg.bed_dissipation_factor, k_omega=cfg.bed_rate_factor,
+                                   eps_s=cfg.bed_string_strain, a_floor=0.5 * self.card.bed_contact_width)
         self.sc = SelfContact(thickness=2 * r0, dhat=self.dhat, kappa=1.0)
         kappa = self.sc.kappa_for_load(weight)
         self.sc.kappa = kappa
@@ -133,9 +162,12 @@ class VTPSimulation:
         self.bed = None
         if cfg.bed_adhesion:
             card = self.card
-            self.bed = BedBonds(z0=self.plane.z0, sigma=card.bed_strength, W=card.bed_work_of_adhesion,
+            G0 = cfg.bed_g0 if cfg.bed_g0 is not None else card.bed_fresh_adhesion_energy
+            self.bed = BedBonds(z0=self.plane.z0, sigma=card.bed_strength, W=G0,
                                 G_mature=card.bed_peel_energy, roughness=cfg.bed_roughness,
-                                width=card.bed_contact_width, grow_width=cfg.bed_grow_width, hot_peel=cfg.bed_hot_peel)
+                                width=card.bed_contact_width, grow_width=cfg.bed_grow_width, molten=cfg.bed_molten,
+                                k_phi=cfg.bed_dissipation_factor, k_omega=cfg.bed_rate_factor,
+                                eps_s=cfg.bed_string_strain)
             # anchor stiffness: the thread's own viscous axial stiffness over one edge and one step, 3 eta A / (h0 dt),
             # as M1's ties use (numerical conditioning; the cohesive law, not k, sets strength and toughness)
             self._anchor_k_per_eta = 3.0 * math.pi * r0**2 / (self.h0 * cfg.dt)
@@ -162,6 +194,8 @@ class VTPSimulation:
         self.stopped = None
         self._pile_since = None  # when the pile under the face last came within the stop distance
         self.birth = np.zeros(self.rod.n)
+        self.rest_time = np.zeros(self.rod.n)  # s each vertex has been at rest (below static_speed)
+        self.static = np.zeros(self.rod.n, dtype=bool)
         self.frames = []
         self._last_ckpt = time.perf_counter()
 
@@ -173,6 +207,7 @@ class VTPSimulation:
         if self.bed is not None:
             self.bed.remap_insert_before_last(n_old)
         self.birth = np.insert(self.birth, n_old - 1, self.t)
+        self.rest_time = np.insert(self.rest_time, n_old - 1, 0.0)
 
     def _refine(self):
         rod = self.rod
@@ -188,6 +223,7 @@ class VTPSimulation:
                 if self.bed is not None:
                     self.bed.remap_split(j)
                 self.birth = np.insert(self.birth, j + 1, 0.5 * (self.birth[j] + self.birth[j + 1]))
+                self.rest_time = np.insert(self.rest_time, j + 1, 0.0)  # a new vertex starts unsettled
                 count += 1
             else:
                 j += 1
@@ -210,6 +246,7 @@ class VTPSimulation:
                 if self.bed is not None:
                     self.bed.remap_merge(i)
                 self.birth = np.delete(self.birth, i)
+                self.rest_time = np.delete(self.rest_time, i)
                 count += 1
             else:
                 i += 1
@@ -265,19 +302,41 @@ class VTPSimulation:
         self.static = np.zeros(rod.n, dtype=bool)
         if cfg.active_set:
             protected = np.arange(max(rod.n - 6, 0), rod.n)  # the nozzle end always stays dynamic
+            settled = movers = None
+            if cfg.static_settled and bed is not None and len(bed):
+                # conservative: on an intact bed anchor (undamaged, no string beyond numerical noise of 1 um), skin
+                # cooled below the freeze temperature (its contact can no longer peel or draw), and at rest for
+                # static_settle_time; thread that is moving or still hot keeps everything within reach dynamic
+                settled = np.zeros(rod.n, dtype=bool)
+                intact = (bed.D == 0.0) & (bed.S <= 0.004 * cfg.thread_radius) & (bed.mode != DRAW)
+                settled[bed.a[intact]] = True
+                cold = Ts < card.bed_freeze_temperature
+                settled &= cold & (self.rest_time >= cfg.static_settle_time)
+                movers = (np.linalg.norm(rod.v, axis=1) > cfg.static_speed) | ~cold
             self.static = static_vertices(rod.x, rod.v, chi, protected, cfg.static_chi, cfg.static_speed,
-                                          cfg.static_reach_over_radius * cfg.thread_radius)
+                                          cfg.static_reach_over_radius * cfg.thread_radius, settled=settled,
+                                          movers=movers)
             if np.any(self.static):
                 sd, sv = prescribed_for_static(rod, self.static)
                 keep = ~np.isin(sd, dofs)
                 dofs = np.concatenate([dofs, sd[keep]])
                 vals = np.concatenate([vals, sv[keep]])
+        self._static_stats = getattr(self, "_static_stats", [0, 0.0, 0])
+        ns = int(np.count_nonzero(self.static))
+        self._static_stats = [max(self._static_stats[0], ns), self._static_stats[1] + ns / max(rod.n, 1),
+                              self._static_stats[2] + 1]
         if self.collider is not None:
             self.collider.begin_step(rod.x, axis=self.nozzle.direction(self.t + h))
         info = self.stepper.step(dofs, vals)
+        # failure of bed anchors and hot welds from the converged state (lagged: it takes effect in the next
+        # solve); the pull rate at a vertex is the larger axial stretch rate of its two edges
+        rate = _stretch_rates(rod.x, rod.v)
+        at_rest = np.linalg.norm(rod.v, axis=1) <= cfg.static_speed
+        self.rest_time = np.where(at_rest, self.rest_time + h, 0.0)
         if bed is not None:
-            # damage from the converged openings (lagged: it takes effect in the next solve)
-            bed.update_damage(rod.x, _voronoi_lengths(rod.x), Ts, card.bed_freeze_temperature, cfg.T_bed)
+            bed.update_damage(rod.x, _voronoi_lengths(rod.x), Ts, card.bed_freeze_temperature, cfg.T_bed,
+                              rate=rate, moduli=card.melt_moduli)
+        self.welds.update_failure(rod.x, Ts, card.weld_temperature, rate, card.melt_moduli)
         self.feeder.after_step(h)
         self.t += h
         # thermal step on the new geometry
@@ -390,6 +449,12 @@ class VTPSimulation:
                     bed_anchors_formed=self.bed.formed if self.bed is not None else 0,
                     bed_anchors_broken=self.bed.broken if self.bed is not None else 0,
                     bed_anchors_broken_molten=self.bed.broken_molten if self.bed is not None else 0,
+                    bed_anchors_drawn_off=self.bed.drawn_off if self.bed is not None else 0,
+                    welds_peeled=self.welds.peeled, welds_drawn_off=self.welds.drawn_off,
+                    static_vertices_final=int(np.count_nonzero(self.static)),
+                    static_vertices_peak=getattr(self, "_static_stats", [0, 0.0, 1])[0],
+                    static_fraction_mean=(getattr(self, "_static_stats", [0, 0.0, 1])[1]
+                                          / max(getattr(self, "_static_stats", [0, 0.0, 1])[2], 1)),
                     bed_peak_peel_use=self.bed.peak_peel_use if self.bed is not None else 0.0,
                     bed_peak_shear_use=self.bed.peak_shear_use if self.bed is not None else 0.0,
                     material_status=self.card.status)
@@ -422,6 +487,8 @@ class VTPSimulation:
                 g["bed_damage"] = self.bed.D
                 g["bed_wetting"] = self.bed.w
                 g["bed_contact_width"] = self.bed.contact_width()
+                g["bed_mode"] = self.bed.mode
+                g["bed_string"] = self.bed.S
             hist = f.create_group("history")
             for k, fr in enumerate(self.frames):
                 s = hist.create_group(f"{k:06d}")

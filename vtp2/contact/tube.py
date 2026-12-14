@@ -144,6 +144,10 @@ class TubeContact:
         S = self._arc(x0)
         self._S_used = S
         L = self.neighbour_length
+        # most pairs found are near neighbours along one thread; w is an end of both segments tried against v,
+        # so a same-thread pair closer than L along the thread can yield no candidate: drop it before expanding
+        keep = (self._thread[i] != self._thread[j]) | (np.abs(S[i] - S[j]) >= L)
+        i, j = i[keep], j[keep]
         cands = []
         # vertex i against the segments that start or end at j, and vertex j against those at i
         for v, w in ((i, j), (j, i)):
@@ -156,7 +160,14 @@ class TubeContact:
                     & (np.minimum(np.abs(vv - ss), np.abs(vv - ss - 1)) > 1)
                 far |= self._thread[vv] != self._thread[ss]
                 cands.append(np.stack([vv[far], ss[far], ss[far] + 1], axis=1))
-        c = np.unique(np.concatenate(cands), axis=0) if cands else np.zeros((0, 3), dtype=int)
+        c = np.concatenate(cands) if cands else np.zeros((0, 3), dtype=int)
+        if len(c):
+            # drop duplicates (a vertex near both ends of a segment is found twice): a candidate is fixed by its
+            # vertex and segment start (the end is start + 1), so sort one integer key per row rather than whole
+            # rows; same set, same lexicographic order as np.unique(c, axis=0), a fraction of the cost
+            key = np.unique(c[:, 0].astype(np.int64) * n + c[:, 1])
+            v, s = key // n, key % n
+            c = np.stack([v, s, s + 1], axis=1).astype(c.dtype, copy=False)
         if self.inactive_tail and len(c):
             first = n - self.inactive_tail
             c = c[(c[:, 0] < first) & (c[:, 1] < first)]

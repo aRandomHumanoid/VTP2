@@ -24,8 +24,21 @@ The model follows reports/Thread bed adhesion and deformation.md:
   reaches final failure is removed; its vertex may re-anchor only while its skin is still above the tack
   temperature. While the skin is molten (above the freeze temperature) the contact cannot slide whatever its
   wetting, because the melt does not slip on the bed and creeps only f / (2 eta) under shear (about 0.1 um/s
-  here), so only peel can damage it, and only with hot_peel (whether a molten contact fails at the interface
-  at all is unknown; hot_peel=False makes it unbreakable until it freezes, bracketing the behaviour).
+  here), so only a normal pull can make it give way.
+* How a molten contact gives way (reports/TPU melt relaxation and green strength.md). Pulled up, it either
+  peels at the interface or yields in the melt and draws a string, whichever needs the smaller stress; the
+  adhesion literature finds exactly these two regimes, switched by adhesion energy over stored elastic energy.
+  After each step, for each molten anchor, with the melt's moduli from the card's Prony modes at the skin
+  temperature and at frequency k_omega times the thread's stretch rate there:
+
+      Gamma = G0 (1 + k_phi tan delta),   s_int = sqrt(3 G' Gamma / a),   s_coh = |G*|,   a = half the strip
+
+  s_int < s_coh: PEEL, bilinear damage with strength s_int and energy Gamma. Otherwise DRAW: no damage; the
+  normal force is capped at s_coh times the area by raising the anchor's rest height (the string lengthens by
+  the excess), and the anchor lets go once the string's Hencky strain ln(1 + S / a) reaches eps_s. The mode is
+  latched and switches only when the ratio crosses 1 by more than a 20% band. Hot contacts pulled slowly draw;
+  cooled ones pulled fast peel. molten="peel" and "hold" keep the earlier brackets (damage at every temperature
+  with W and sigma; no failure until the skin freezes).
 * Wetting and maturation. While the contact is compressive and the skin above the freeze temperature, the
   wetted fraction grows as w <- 1 - (1 - w) exp(-h / tau_w) with the roughness-filling time
   tau_w = eta(T) lambda / Gamma (lambda about 0.3 um for smooth PEI or glass, 20 um for textured PEI). The peel
@@ -47,7 +60,8 @@ import math
 import numpy as np
 import scipy.sparse as sp
 
-_PER_BOND = ("a", "p", "k", "w", "half_width", "kappa", "D")
+_PER_BOND = ("a", "p", "k", "w", "half_width", "kappa", "D", "mode", "S")
+UNDECIDED, PEEL, DRAW = 0, 1, 2
 
 
 def hopper_rate(a, R, gamma, eta, a_eq=None, f_n=0.0):
@@ -95,16 +109,24 @@ class BedBonds:
     """Cohesive anchors to a horizontal bed at z = z0 (an extra potential for the stepper)."""
 
     def __init__(self, z0=0.0, sigma=1e5, tau=None, W=0.08, G_mature=10.0, roughness=3e-7, width=3e-5,
-                 grow_width=False, hot_peel=True):
+                 grow_width=False, molten="mode", k_phi=1.0, k_omega=1.0, eps_s=3.0, band=1.2):
         self.z0 = float(z0)
         self.sigma = float(sigma)                       # Pa, normal (peel) strength of the wetted area
         self.tau = float(sigma if tau is None else tau)  # Pa, shear strength
-        self.W = float(W)                               # J/m^2, fresh peel energy at full wetting
+        self.W = float(W)                               # J/m^2, fresh peel energy at full wetting (G0)
         self.G_mature = float(G_mature)                 # J/m^2, peel energy once cooled to the bed temperature
         self.roughness = float(roughness)               # m, bed roughness the melt must fill (wetting time scale)
         self.width = float(width)                       # m, contact width when it is not grown
         self.grow_width = bool(grow_width)
-        self.hot_peel = bool(hot_peel)                  # False: no interfacial damage while the skin is molten
+        if molten not in ("mode", "peel", "hold"):
+            raise ValueError("molten must be 'mode', 'peel' or 'hold'")
+        self.molten = molten                            # how a molten contact gives way (module docstring)
+        self.k_phi = float(k_phi)                       # dissipation multiplier in Gamma = G0 (1 + k_phi tan d)
+        self.k_omega = float(k_omega)                   # contact frequency / thread stretch rate
+        self.eps_s = float(eps_s)                       # Hencky strain of a drawn string at release
+        self.band = float(band)                         # mode latch band on s_int / s_coh
+        self.mode = np.zeros(0, dtype=np.int8)          # UNDECIDED, PEEL or DRAW
+        self.S = np.zeros(0)                            # m, string drawn from the anchor
         self.a = np.zeros(0, dtype=int)                 # anchored vertex
         self.p = np.zeros((0, 3))                       # anchor point
         self.k = np.zeros(0)                            # N/m, tie stiffness
@@ -115,6 +137,7 @@ class BedBonds:
         self.formed = 0
         self.broken = 0
         self.broken_molten = 0                          # of those, peeled while the skin was still molten
+        self.drawn_off = 0                              # of those, let go after drawing a string (molten, DRAW)
         self.peak_peel_use = 0.0                        # largest normal force / capacity, undamaged anchors w >= 0.5
         self.peak_shear_use = 0.0                       # largest shear force / capacity, same anchors once frozen
 
@@ -160,6 +183,8 @@ class BedBonds:
         self.half_width = np.concatenate([self.half_width, np.full(m, a0)])
         self.kappa = np.concatenate([self.kappa, np.zeros(m)])
         self.D = np.concatenate([self.D, np.zeros(m)])
+        self.mode = np.concatenate([self.mode, np.full(m, UNDECIDED, dtype=np.int8)])
+        self.S = np.concatenate([self.S, np.zeros(m)])
         self.formed += m
         return m
 
@@ -204,36 +229,77 @@ class BedBonds:
         dt = np.linalg.norm(d[:, :2], axis=1)
         return dn, dt
 
-    def update_damage(self, x, ell, T_skin, T_freeze, T_bed):
-        """After a converged step: grow damage from the openings reached, never letting it fall, and remove anchors
-        that have fully separated. Returns the number removed."""
+    def mode_stresses(self, T_skin, rate, moduli):
+        """Interfacial crack stress s_int and melt yield stress s_coh (Pa) and the toughness Gamma (J/m^2) of each
+        anchor: moduli(T, omega) -> (G', G'') of the melt at the anchor's skin temperature and at k_omega times the
+        thread's stretch rate there (floored at 0.1 1/s)."""
+        Ts = np.asarray(T_skin)[self.a]
+        r = np.maximum(np.abs(np.asarray(rate)[self.a]), 0.1)
+        Gp, Gpp = moduli(Ts, self.k_omega * r)
+        Gp = np.maximum(Gp, 1e-30)
+        Gamma = self.W * (1.0 + self.k_phi * Gpp / Gp)
+        a_half = 0.5 * self.contact_width()
+        return np.sqrt(3.0 * Gp * Gamma / a_half), np.hypot(Gp, Gpp), Gamma
+
+    def update_damage(self, x, ell, T_skin, T_freeze, T_bed, rate=None, moduli=None):
+        """After a converged step: grow damage from the openings reached, never letting it fall; under the mode
+        rule, let drawing anchors yield and lengthen their strings; remove anchors that have let go. rate: the
+        thread's stretch rate per vertex (1/s) and moduli(T, omega) -> (G', G''), both needed for molten="mode".
+        Returns the number removed."""
         if not len(self):
             return 0
         A = np.maximum(self.area(ell), 1e-30)
         G = self.peel_energy(T_skin, T_freeze, T_bed)
         dn, dt = self.openings(x)
         # a molten contact does not slide: the melt does not slip on the bed and creeps only f / (2 eta) under
-        # shear, so while the skin is above T_freeze only peel (normal opening) can damage it, and only if
-        # hot_peel; once frozen, both modes count against the wetted area
+        # shear, so while the skin is above T_freeze only a normal pull can make it give way; once frozen, both
+        # modes count against the wetted area
         molten = np.asarray(T_skin)[self.a] >= T_freeze
         dt = np.where(molten, 0.0, dt)
+        sigma = np.full(len(self), self.sigma)
+        live = np.ones(len(self), dtype=bool)
+        released = np.zeros(len(self), dtype=bool)
+        if self.molten == "hold":
+            live = ~molten
+        elif self.molten == "mode":
+            self.mode = np.where(molten, self.mode, PEEL).astype(np.int8)  # frozen contacts peel (maturing)
+            if np.any(molten):
+                s_int, s_coh, Gamma = self.mode_stresses(T_skin, rate, moduli)
+                ratio = s_int / np.maximum(s_coh, 1e-30)
+                pick = np.where(ratio < 1.0, PEEL, DRAW)
+                latched = np.where(ratio < 1.0 / self.band, PEEL, np.where(ratio > self.band, DRAW, self.mode))
+                self.mode = np.where(molten, np.where(self.mode == UNDECIDED, pick, latched), self.mode).astype(np.int8)
+                peel = molten & (self.mode == PEEL)
+                draw = molten & (self.mode == DRAW)
+                sigma = np.where(peel, s_int, sigma)
+                G = np.where(peel, Gamma, G)
+                # drawing: the foot yields at s_coh; the rest height rises by the opening beyond the yield force
+                stiff = np.maximum((1.0 - self.D) * self.k, 1e-30)
+                yield_open = s_coh * A / stiff
+                excess = np.where(draw, np.maximum(np.maximum(dn, 0.0) - yield_open, 0.0), 0.0)
+                self.p[:, 2] += excess
+                self.S = self.S + excess
+                dn = dn - excess
+                released = draw & (np.log1p(self.S / (0.5 * self.contact_width())) >= self.eps_s)
+                live = ~draw
         # how close undamaged, mostly wetted anchors come to their capacity (elastic force over force at onset)
-        fresh = (self.D == 0.0) & (self.w >= 0.5)
+        fresh = (self.D == 0.0) & (self.w >= 0.5) & live
         if np.any(fresh):
             self.peak_peel_use = max(self.peak_peel_use, float(np.max(
-                self.k[fresh] * np.maximum(dn[fresh], 0.0) / (self.sigma * A[fresh]))))
+                self.k[fresh] * np.maximum(dn[fresh], 0.0) / (sigma[fresh] * A[fresh]))))
             self.peak_shear_use = max(self.peak_shear_use, float(np.max(
                 self.k[fresh] * dt[fresh] / (self.tau * A[fresh]))))
-        dm, d0, df = mixed_mode_bilinear(dn, dt, self.k, self.sigma * A, self.tau * A, G * A, G * A)
-        live = np.ones(len(self), dtype=bool) if self.hot_peel else ~molten
+        dm, d0, df = mixed_mode_bilinear(dn, dt, self.k, sigma * A, self.tau * A, G * A, G * A)
         self.kappa = np.where(live, np.maximum(self.kappa, dm), self.kappa)
         kap = self.kappa
         D_new = np.where(kap > d0, df * (kap - d0) / np.maximum(kap * (df - d0), 1e-300), 0.0)
         self.D = np.where(live, np.maximum(self.D, np.clip(D_new, 0.0, 1.0)), self.D)
-        gone = live & (kap >= df)
+        peeled = live & (kap >= df)
+        gone = peeled | released
         n = int(np.count_nonzero(gone))
         if n:
-            self.broken_molten += int(np.count_nonzero(gone & molten))
+            self.broken_molten += int(np.count_nonzero(peeled & molten))
+            self.drawn_off += int(np.count_nonzero(released))
             self._keep(~gone)
             self.broken += n
         return n
