@@ -1,7 +1,10 @@
-# PLACEHOLDER material card. Every value here is an order-of-magnitude estimate taken from the
-# VTP simulator design document's "Physical regime" section or typical TPU literature ranges.
-# None of it is a measurement of this material. Replace each entry with the measured value and
-# its source (instrument, sample, date, fit) before any validation run (milestone M2).
+# PLACEHOLDER material card. Most values here are order-of-magnitude estimates taken from the
+# VTP simulator design document's "Physical regime" section or typical TPU literature ranges; the melt spectrum,
+# the solid modulus's temperature factor and the ordering kinetics follow reports/TPU thread elasticity during
+# cooling.md (Table 4), and a few values come from the NinjaFlex datasheet or the TPU literature summarised in
+# reports/Strand weld strength vs temperature.md, as each source says. None of it is a measurement of this
+# material's sample. Replace each entry with the measured value and its source (instrument, sample, date, fit)
+# before any validation run (milestone M2).
 name: NinjaFlex 85A
 status: placeholder
 
@@ -10,31 +13,71 @@ heat_capacity: {value: 1800.0, units: J/kg/K, source: "placeholder: design doc e
 thermal_conductivity: {value: 0.2, units: W/m/K, source: "placeholder: design doc estimate"}
 emissivity: {value: 0.9, units: "-", source: "placeholder: typical polymer"}
 surface_tension: {value: 0.03, units: N/m, source: "placeholder: design doc estimate"}
+tensile_strength: {value: 2.6e7, units: Pa, source: "NinjaFlex 85A datasheet: tensile strength of printed bars, 26 MPa"}
 
 viscoelastic:
-  # Prony series at T_ref, about one mode per decade; zero-shear viscosity sum(G*lambda) ~ 1.1e3 Pa s
+  # Prony series at T_ref (210 C), reports/TPU thread elasticity during cooling.md, Table 4. The four modes from 1 ms
+  # to 1 s are a non-negative least-squares fit of NinjaTek Cheetah 95A's G' and G'' at 218 C (Harris et al. 2019,
+  # the only oscillatory data on a NinjaTek filament), shifted to 210 C at 137 kJ/mol, with the fit's weak 10 s mode
+  # dropped; they give a zero-shear viscosity of 418 Pa s against NinjaFlex's measured 390-415 Pa s at 210 C (Ritzen,
+  # Montano & Garcia 2021). The 10 us mode adds only 3 Pa s to the melt at 210 C but leaves cooled thread the
+  # quenched rubber's stiffness, 0.30 MPa at 60 C. Zero-shear viscosity sum(G*lambda) = 421.5 Pa s. The previous
+  # placeholder (2e5, 5e4, 1e4, 2e3 Pa at 1 ms-1 s, 3.7e3 Pa s) reproduced the Estane 58206 pellet grade and was
+  # about ten times too stiff for the filament. All relaxation times may be off by x0.5-3 (grade, drying, hot-end
+  # history).
   prony:
-    - {G: {value: 2.0e5, units: Pa, source: placeholder}, lambda: {value: 1.0e-3, units: s, source: placeholder}}
-    - {G: {value: 5.0e4, units: Pa, source: placeholder}, lambda: {value: 1.0e-2, units: s, source: placeholder}}
-    - {G: {value: 1.0e4, units: Pa, source: placeholder}, lambda: {value: 1.0e-1, units: s, source: placeholder}}
-    - {G: {value: 2.0e3, units: Pa, source: placeholder}, lambda: {value: 1.0e+0, units: s, source: placeholder}}
+    - {G: {value: 3.0e5, units: Pa, source: "fast plateau: quenched soft TPU reads 26-45 Shore A on release, shear modulus 0.3-0.7 MPa (US 6,790,916, Gent conversion); range 3-7e5"}, lambda: {value: 1.0e-5, units: s, source: "chosen so the mode adds 3 Pa s at 210 C and engages near 80-100 C on a 1 s scale; unconstrained by data"}}
+    - {G: {value: 3.5e3, units: Pa, source: "Cheetah 95A fit (Harris et al. 2019) shifted to 210 C"}, lambda: {value: 1.0e-3, units: s, source: "decade grid"}}
+    - {G: {value: 5.5e3, units: Pa, source: "Cheetah 95A fit (Harris et al. 2019) shifted to 210 C"}, lambda: {value: 1.0e-2, units: s, source: "decade grid"}}
+    - {G: {value: 1.7e3, units: Pa, source: "Cheetah 95A fit (Harris et al. 2019) shifted to 210 C"}, lambda: {value: 1.0e-1, units: s, source: "decade grid"}}
+    - {G: {value: 190.0, units: Pa, source: "Cheetah 95A fit (Harris et al. 2019) shifted to 210 C; range 60-400"}, lambda: {value: 1.0e+0, units: s, source: "decade grid"}}
   shift:
-    type: WLF
-    C1: {value: 8.86, source: "placeholder: universal WLF constants"}
-    C2: {value: 101.6, units: K, source: "placeholder: universal WLF constants"}
+    # Arrhenius with the TPU melt's flow activation energy. The universal WLF constants used before were
+    # 2-13 times steeper than that and diverged at 108 C. Hard-segment ordering on cooling is left to the
+    # solid-fraction term (chi_relax_beta) until NinjaFlex rheology is measured.
+    type: arrhenius
+    Ea: {value: 1.37e5, units: J/mol, source: "TPU melt flow activation energy 131-144 kJ/mol (Hentschel & Munstedt 2001; Lu et al. 2003), mid value"}
     T_ref: {value: 483.15, units: K, source: "placeholder: 210 C extrusion temperature"}
 
 solidification:
-  G_solid: {value: 1.0e7, units: Pa, source: "placeholder: TPU 85A room-temperature shear modulus order"}
+  G_solid: {value: 4.0e6, units: Pa, source: "NinjaFlex 85A datasheet tensile modulus 12 MPa, G = E/3 (at 25 C)"}
+  # The solid modulus is G_solid f(T) chi. f follows annealed Elastollan 1185A in torsion (13 MPa at 50 C, 8-9 at 100,
+  # 3 at 130; BASF Elastollan material properties) and the dissolution of hard domains by 185 C at 30 wt% hard
+  # segment (Stribeck et al. 2019): 0.8, 0.6, 0.2-0.3 and zero at 60, 100, 130 and 150-170 C (reports/TPU thread
+  # elasticity during cooling.md). chi never decreases, so f is also the only way reheated thread softens.
+  G_solid_temperature_factor:
+    T: {value: [298.15, 333.15, 373.15, 403.15, 433.15], units: K, source: "25, 60, 100, 130, 160 C"}
+    factor: {value: [1.0, 0.8, 0.6, 0.25, 0.0], source: "reports/TPU thread elasticity during cooling.md, Table 4 (0.2-0.3 at 130 C; zero somewhere in 150-170 C)"}
   chi_relax_beta: {value: 12.0, source: "placeholder: relaxation slows e^12 at full solid fraction"}
   latent_heat: {value: 2.0e4, units: J/kg, source: "placeholder: small hard-segment ordering enthalpy"}
   nakamura:
-    n: {value: 2.0, source: placeholder}
-    K_max: {value: 2.0, units: 1/s, source: placeholder}
-    T_max: {value: 393.15, units: K, source: placeholder}
-    D: {value: 40.0, units: K, source: placeholder}
+    n: {value: 2.0, source: "placeholder within 1.5-3: no fit exists for a soft TPU"}
+    K_max: {value: 0.01, units: 1/s, source: "placeholder at the upper end of 0.001-0.01 1/s: TPU hard-segment structuring takes 348-708 s at 120-195 C and crystallization starts after 1-5 min (reports/TPU melt relaxation and green strength.md); the earlier 2 1/s was 2-3 orders of magnitude too fast"}
+    T_max: {value: 368.15, units: K, source: "95 C, range 60-140 C: a thread cooling at 1,200-3,600 K/min never orders at the 145 C seen at 20 K/min (Stribeck et al. 2019); Desmopan 85A structured during pre-cooling at 90-100 C but needed minutes at 110-130 C and hours at 160 C (Polym. Eng. Sci., doi 10.1002/pen.24101); reports/TPU thread elasticity during cooling.md"}
+    # full widths at half maximum: half-times 83 s at 95 C, 3 min at 110 C, 14 min at 120 C, days at 145 C, 19 h at 25 C
+    D_below: {value: 45.0, units: K, source: "40-50 K: brackets the ~20 h in which Elastollan's hardness settles at 23 C"}
+    D_above: {value: 27.5, units: K, source: "25-30 K: minutes at 110-130 C, hours at 160 C"}
 
 contact:
-  tack_temperature: {value: 423.15, units: K, source: placeholder}
-  weld_temperature: {value: 443.15, units: K, source: placeholder}
+  # A landed thread anchors to the bed (no slip) when its own skin is at least this hot; the bed never softens,
+  # so the gate is the thread's skin, not a mean with the bed (reports/Thread bed adhesion and deformation.md).
+  tack_temperature: {value: 423.15, units: K, source: "placeholder within 130-180 C: hard domains re-form near 145 C on cooling and dissolve near 185 C (Stribeck et al. 2019); never measured for bed contact"}
+  bed_freeze_temperature: {value: 423.15, units: K, source: "placeholder within 145-180 C: viscosity x100 near 155 C (Arrhenius), hard-domain ordering; ends wetting and starts bond maturation"}
+  bed_work_of_adhesion: {value: 0.08, units: J/m^2, source: "derived 0.05-0.10 (OWRK with generic polyurethane and polyimide surface energies, Accu Dyne); peel energy of a freshly wetted contact"}
+  bed_peel_energy: {value: 10.0, units: J/m^2, source: "placeholder within 1-100: Gent-Schultz amplification of the work of adhesion as the rubber cools; TPU tears smooth PEI; never measured"}
+  bed_strength: {value: 1.0e5, units: Pa, source: "placeholder within 0.01-4 MPa: squashed PLA/PP first layers average 10-130 kPa (a lower bound), 2.5-7.3 MPa intrinsic on PVA (Hirsch et al. 2025)"}
+  bed_contact_width: {value: 3.0e-5, units: m, source: "derived 25-70 um: frozen Hopper spreading width, floored at the rubber's JKR width; never measured"}
+  # Pulled while molten, a bed contact peels or strings by the stress rule of reports/TPU melt relaxation and green
+  # strength.md; this energy decides which. Best guess, unmeasured: surface energies give only 0.05-0.10 and miss
+  # urethane N-H hydrogen bonding to PEI imide or glass silanol; molten hot melts separate cohesively; TPU strings
+  # on travel moves while freshly squashed first-layer lines (contacts ~10x wider, which favours peeling) stay put,
+  # which under the rule needs G0 of order 1 J/m^2 or more. Bracket 0.3-3.
+  bed_fresh_adhesion_energy: {value: 1.0, units: J/m^2, source: "best guess within 0.3-3 (reasoning above); a filmed lift-off test on the printer would measure it"}
+  # Pulled while hot, a weld peels along its interface or draws; the interface energy rises from the work of
+  # cohesion 2 gamma toward this value as the interface heals (Wool, energy ~ D_h^2).
+  weld_healed_energy: {value: 20.0, units: J/m^2, source: "best guess within 9-29: debonding work of molten copolyester hot melts at 140-180 C and about 6 1/s (Misiak et al. 2025); TPU unmeasured"}
+  # Strands weld when their interface temperature, the mean of the two skin temperatures, reaches this.
+  weld_temperature: {value: 423.15, units: K, source: "placeholder within 130-170 C, bracketed by 85A TPU flow and hard-segment melting temperatures; never measured for TPU-TPU welds"}
+  heal_time_fraction: {value: 1.0, source: "placeholder: full strength at one longest relaxation time (Wool); the evidence allows 0.03-1"}
+  weld_strength_fraction: {value: 0.6, source: "placeholder: extrusion-printed welds reach 40-85% of bulk strength"}
   friction: {value: 0.5, source: placeholder}

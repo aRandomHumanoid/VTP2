@@ -13,6 +13,8 @@ Within a step the strain is taken to vary linearly, which integrates the creep e
 (recursive convolution). Each mode then acts during the step as a spring of stiffness a_k E_k with an
 effective rest strain s*_k, with a_k = (lambda/h)(1 - exp(-h/lambda)), so the step stays a minimization.
 One fast mode (lambda << h, E lambda = mu) is the Newtonian viscous thread of Discrete Viscous Threads.
+A mode's modulus can also change over time (mod_s, mod_b multipliers); set_mode_modulus grows a solidifying mode
+stress-free in the current shape.
 """
 from __future__ import annotations
 
@@ -207,6 +209,31 @@ class Rod:
         self._eff = (ks * a_s, eps_star, EI * a_b, k_star, GJ * a_b, m_star)
         self._relax = (a_s, a_b)
 
+    def set_mode_modulus(self, k, mod_s, mod_b, stress_free_growth=True):
+        """Set mode k's modulus multipliers on the stretch elements (per edge) and the bend-twist elements (per
+        interior vertex).
+
+        With stress_free_growth (a solidifying mode), modulus the mode gains is born stress-free in the current shape
+        (Bazant & Prasannan 1989): where a multiplier grows from m_old to m_new, the mode's rest strains move toward
+        the current strains s by (m_new - m_old) / m_new, which leaves its stress m (s - s_bar) unchanged at that
+        moment; where it falls, the stress falls with it. A mode that grows from zero starts with s_bar = s, so new
+        material, extruded straight or bent, carries no memory of the shape it had before it solidified. Without it,
+        the mode's stress is m times all the strain since its rest state (a secant law)."""
+        mod_s = np.asarray(mod_s, dtype=float)
+        mod_b = np.asarray(mod_b, dtype=float)
+        if stress_free_growth:
+            old_s, old_b = self.mod_s[:, k], self.mod_b[:, k]
+            gs = np.where(mod_s > old_s, (mod_s - old_s) / np.where(mod_s > 0, mod_s, 1.0), 0.0)
+            gb = np.where(mod_b > old_b, (mod_b - old_b) / np.where(mod_b > 0, mod_b, 1.0), 0.0)
+            if np.any(gs > 0) or np.any(gb > 0):
+                eps, k1, k2, m, _ = self.strains(self.q())
+                self.epsbar[:, k] += gs * (eps - self.epsbar[:, k])
+                kk = np.stack([k1, k2], axis=1)
+                self.kbar[:, k, :] += gb[:, None] * (kk - self.kbar[:, k, :])
+                self.mbar[:, k] += gb * (m - self.mbar[:, k])
+        self.mod_s[:, k] = mod_s
+        self.mod_b[:, k] = mod_b
+
     # ------------------------------------------------------------------ energy
 
     def elastic(self, q, value_only=False, psd=True):
@@ -351,11 +378,12 @@ class Rod:
         *_, ref = self.strains(self.q())
         self.ref_twist = ref
 
-    def coarsen(self, min_edge, keep_last=2, blocked=None):
+    def coarsen(self, min_edge, keep_last=2, blocked=None, on_merge=None):
         """Merge vertices bounding edges shorter than min_edge (never the nozzle end or the free tip).
 
         blocked: per-vertex mask of vertices that must not be merged (near a contact: replacing two edges
         by one chord cuts the corner and could push the thread inside another strand's thickness).
+        on_merge: optional callable (i) run after each merge_vertex(i), to remap per-vertex data.
         """
         count = 0
         i = 1
@@ -370,21 +398,26 @@ class Rod:
                 if blocked is not None:
                     del blocked[i]
                 self.merge_vertex(i)
+                if on_merge is not None:
+                    on_merge(i)
                 count += 1
             else:
                 i += 1
         return count
 
-    def refine(self, max_edge, keep_last=2, can_split=None):
+    def refine(self, max_edge, keep_last=2, can_split=None, on_split=None):
         """Split every edge longer than max_edge (except the last `keep_last` edges at the nozzle).
 
         can_split: optional callable (x, j) -> bool, e.g. TubeContact.can_split, that vetoes a split whose new
-        vertex would start inside another strand's contact range."""
+        vertex would start inside another strand's contact range. on_split: optional callable (j) run after
+        each split_edge(j), to remap per-vertex data."""
         count = 0
         j = 0
         while j < self.n - 1 - keep_last:
             if np.linalg.norm(self.x[j + 1] - self.x[j]) > max_edge and (can_split is None or can_split(self.x, j)):
                 self.split_edge(j)
+                if on_split is not None:
+                    on_split(j)
                 count += 1
             else:
                 j += 1

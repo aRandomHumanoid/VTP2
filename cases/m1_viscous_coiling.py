@@ -2,13 +2,17 @@
 
 The thread is Discrete-Viscous-Threads physics: one fast Maxwell mode with E * lambda = 3 mu (Trouton
 stretching 3 mu A, bending 3 mu I, twisting mu J), material inserted at the nozzle, refinement of
-stretched edges. The coiling frequency is the rotation rate of the thread's crossing of a fixed height
-just above the plate.
+stretched edges. Landed thread stays where it touched the plate or another strand (no-slip ties, as for a
+wetting liquid; --no-stick-plate and --no-stick-threads switch them off). Without strand ties the falling
+thread slides off the pile and never settles into coiling. The coiling frequency is the rotation rate of the
+thread's crossing of a fixed height, 60% of the nozzle height by default: with ties the coils stack into a
+column, which buries a probe close to the plate.
 
 Usage:
     python cases/m1_viscous_coiling.py --height 0.03 --time 6
     python cases/m1_viscous_coiling.py --heights 0.01,0.02,0.04,0.08 --time 8
     python cases/m1_viscous_coiling.py --height 0.03 --belt 0.01      # fluid-mechanical sewing machine
+    python cases/m1_viscous_coiling.py --height 0.02 --time 12 --no-stick-threads   # frictionless strands
 """
 from __future__ import annotations
 
@@ -23,7 +27,7 @@ import h5py
 import numpy as np
 
 import vtp2  # noqa: F401
-from vtp2.contact import PlaneContact, TubeContact as SelfContact
+from vtp2.contact import PlaneContact, Ties, TubeContact as SelfContact
 from vtp2.contact.stiffness import initial_kappa
 from vtp2.nozzle import AnalyticNozzle, NozzleFeeder
 from vtp2.solver import Stepper
@@ -45,10 +49,13 @@ class ViscousParams:
     dt: float = 2e-3
     sim_time: float = 6.0
     newton_tol: float = 1e-3
-    probe_height_radii: float = 3.0  # frequency probe height above the plate, in nozzle radii
+    probe_height_fraction: float = 0.6  # frequency probe height, as a fraction of the nozzle height (above the coil column)
     max_pile_fraction: float = 0.33  # stop when the coil pile reaches this fraction of the nozzle height
     save_every: float = 0.02         # s, frames kept for the viewer
     seed: int = 0
+    stick_plate: bool = True       # no-slip on the plate: vertices that touch it are anchored where they land
+    stick_threads: bool = True     # no-slip between strands: touching strands are tied where they meet
+    tie_factor: float = 1.0        # tie stiffness, in units of the thread's viscous axial stiffness 3 mu A / (h0 dt)
 
     @property
     def mu(self):
@@ -76,8 +83,14 @@ def build(p: ViscousParams):
     sc.set_topology(rod.x, edge_len=h0)
     plane = PlaneContact(z0=0.0, dhat=dhat, kappa=weight / dhat, mu=p.mu_plate, velocity=(p.belt_speed, 0.0),
                          eps_v=1e-2 * p.exit_speed)
-    st = Stepper(rod, h=p.dt, self_contact=sc, plane=plane, tol_x=p.newton_tol * h0)
-    return rod, feeder, st, sc, h0
+    ties = None
+    if p.stick_plate or p.stick_threads:
+        k_tie = p.tie_factor * 3.0 * p.mu * math.pi * r0**2 / (h0 * p.dt)
+        ties = Ties(k_tie, exclude=int(math.ceil(math.pi * r0 / h0)) + 2, spacing=2, z0=0.0,
+                    velocity=(p.belt_speed, 0.0))
+    st = Stepper(rod, h=p.dt, self_contact=sc, plane=plane, tol_x=p.newton_tol * h0,
+                 extras=[ties] if ties is not None else None)
+    return rod, feeder, st, sc, h0, ties
 
 
 def probe_azimuth(x, z_probe):
@@ -93,24 +106,38 @@ def probe_azimuth(x, z_probe):
 
 
 def run(p: ViscousParams, out: Path | None = None, verbose=True):
-    rod, feeder, st, sc, h0 = build(p)
+    rod, feeder, st, sc, h0, ties = build(p)
     n_steps = int(round(p.sim_time / p.dt))
-    z_probe = p.probe_height_radii * p.nozzle_radius
+    z_probe = p.probe_height_fraction * p.height
+    tie_reach = sc.thickness + 4.0 * sc.dhat  # vertex centres this close are touching (allows for a vertex resting mid-edge)
     az_t, az = [], []
     frames, times = [], []
     every = max(1, int(round(p.save_every / p.dt)))
     t0 = time.perf_counter()
     for k in range(1, n_steps + 1):
         t = k * p.dt
+        n_old = rod.n
         dofs, vals, inserted = feeder.before_step(p.dt)
         if inserted:
             sc.set_topology(rod.x, edge_len=h0)
+            if ties is not None:
+                ties.remap_insert_before_last(n_old)
         info = st.step(dofs, vals)
         feeder.after_step(p.dt)
-        refined = rod.refine(p.max_edge_factor * h0, keep_last=2, can_split=sc.can_split)
-        refined += rod.coarsen(p.min_edge_factor * h0, keep_last=2, blocked=sc.near_contact(rod.x))
+        refined = rod.refine(p.max_edge_factor * h0, keep_last=2, can_split=sc.can_split,
+                             on_split=ties.remap_split if ties is not None else None)
+        refined += rod.coarsen(p.min_edge_factor * h0, keep_last=2, blocked=sc.near_contact(rod.x),
+                               on_merge=ties.remap_merge if ties is not None else None)
         if refined:
             sc.set_topology(rod.x, edge_len=h0)
+        if ties is not None:
+            ties.advance(p.dt)
+            free = np.ones(rod.n, dtype=bool)
+            free[-3:] = False  # never the clamped nozzle vertices
+            if p.stick_plate:
+                ties.detect_anchors(rod.x, rod.vertex_radius(), sc.dhat, eligible=free)
+            if p.stick_threads:
+                ties.detect_pairs(rod.x[:-3], tie_reach)
         if k % 50 == 0 and pile_height(rod.x, p.height) > p.max_pile_fraction * p.height:
             if verbose:
                 print(f"t={t:6.2f} s: the coil pile reached {p.max_pile_fraction:.0%} of the nozzle height; stopping "
@@ -126,7 +153,8 @@ def run(p: ViscousParams, out: Path | None = None, verbose=True):
         if verbose and k % 250 == 0:
             its = np.mean([h.iterations for h in st.history[-250:]])
             print(f"t={t:6.2f} s  n={rod.n}  steps/s={k / (time.perf_counter() - t0):6.1f}  newton={its:4.1f}  "
-                  f"contacts={info.contacts}", flush=True)
+                  f"contacts={info.contacts}" + (f"  ties={ties.i.size}+{ties.a.size}" if ties is not None else ""),
+                  flush=True)
     freq = coiling_frequency(np.array(az_t), np.array(az), t_skip=0.4 * (az_t[-1] if az_t else p.sim_time))
     stats = dict(wall_seconds=time.perf_counter() - t0, steps=n_steps,
                  newton_mean=float(np.mean([h.iterations for h in st.history])),
@@ -177,11 +205,18 @@ def main():
     ap.add_argument("--time", type=float, default=6.0)
     ap.add_argument("--belt", type=float, default=0.0)
     ap.add_argument("--dt", type=float, default=2e-3)
+    ap.add_argument("--stick-plate", action=argparse.BooleanOptionalAction, default=True,
+                    help="anchor thread where it touches the plate (default on)")
+    ap.add_argument("--stick-threads", action=argparse.BooleanOptionalAction, default=True,
+                    help="tie touching strands where they meet (default on)")
+    ap.add_argument("--tie-factor", type=float, default=1.0)
     a = ap.parse_args()
     hs = [float(s) for s in a.heights.split(",")] if a.heights else [a.height]
     for H in hs:
-        p = ViscousParams(height=H, sim_time=a.time, belt_speed=a.belt, dt=a.dt)
-        tag = f"H{H * 1000:.0f}mm_belt{a.belt * 1000:.0f}mmps_dt{a.dt * 1e3:.2f}ms"
+        p = ViscousParams(height=H, sim_time=a.time, belt_speed=a.belt, dt=a.dt, stick_plate=a.stick_plate,
+                          stick_threads=a.stick_threads, tie_factor=a.tie_factor)
+        stick = ("_stickplate" if a.stick_plate else "") + ("_stickthreads" if a.stick_threads else "")
+        tag = f"H{H * 1000:.0f}mm_belt{a.belt * 1000:.0f}mmps_dt{a.dt * 1e3:.2f}ms{stick}"
         res = run(p, Path(f"runs/m1/{tag}.h5"))
         print(json.dumps(res), flush=True)
 

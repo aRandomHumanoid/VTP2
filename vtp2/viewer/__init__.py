@@ -91,7 +91,11 @@ def _case_title(params):
     if "ratio" in params:
         return f"M0 belt coiling, belt/feed = {params['ratio']:.2f}"
     if "nozzle_radius" in params and "height" in params:
-        return f"M1 viscous coiling, H = {1e3 * params['height']:.0f} mm"
+        # runs saved before the no-slip ties existed carry neither flag, and had no ties
+        plate, threads = bool(params.get("stick_plate", False)), bool(params.get("stick_threads", False))
+        ties = {(False, False): "no ties", (True, False): "plate ties", (False, True): "strand ties",
+                (True, True): "strand and plate ties"}[(plate, threads)]
+        return f"M1 viscous coiling, H = {1e3 * params['height']:.0f} mm, {ties}"
     return ""
 
 
@@ -206,12 +210,16 @@ def _nozzle_title(nozzle):
     if nozzle.startswith("KlipperReplay"):
         m = re.match(r"KlipperReplay\(([^,)]*)", nozzle)
         return f"Klipper replay: {m.group(1)}" if m else "Klipper replay"
-    m = re.match(r"AnalyticNozzle\(position0=\(([^)]*)\), velocity=\(([^)]*)\)", nozzle)
+    m = re.match(r"(AnalyticNozzle|PausingNozzle)\(position0=\(([^)]*)\), velocity=\(([^)]*)\)", nozzle)
     if m:
-        p0 = [float(s) for s in m.group(1).split(",")]
-        v = [float(s) for s in m.group(2).split(",")]
+        p0 = [float(s) for s in m.group(2).split(",")]
+        v = [float(s) for s in m.group(3).split(",")]
         speed = 1e3 * float(np.linalg.norm(v))
         where = f"H = {1e3 * p0[2]:.2f} mm"
+        if m.group(1) == "PausingNozzle":
+            T = re.search(r"period=([\d.eE+-]+)", nozzle); f = re.search(r"pause_fraction=([\d.eE+-]+)", nozzle)
+            T, f = (float(T.group(1)) if T else 0.0), (float(f.group(1)) if f else 0.0)
+            return f"Stop-and-go line, {speed:.0f} mm/s moving, paused {100 * f:.0f}% of each {1e3 * T:.0f} ms, {where}"
         return f"Single line, V = {speed:.0f} mm/s, {where}" if speed > 0 else f"Stationary nozzle, {where}"
     return ""
 
