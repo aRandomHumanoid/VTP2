@@ -50,6 +50,9 @@ class VTPConfig:
     h_contact: float = 2000.0          # W/m^2/K, weld and bed contact conductance (placeholder)
     weld_attach_stiffness: float | None = None  # N/m a weld has from first contact; None: carry the weight
                                                 # of 20 radii of thread within half the barrier range
+    max_pile_fraction: float | None = 0.5  # stop when thread laid earlier, under the nozzle, rises to within
+                                           # (1 - this) of the starting stand-off below the exit (the nozzle
+                                           # would bury itself in its pile); None disables the stop
     nozzle_collider: bool = True       # the nozzle tip (flat face and cone) keeps deposited thread out
     nozzle_tip_radius: float = 5e-4    # m, flat face at the exit (placeholder: about 1 mm across for a 0.4 mm nozzle)
     nozzle_cone_half_angle_deg: float = 45.0  # cone half-angle from the axis (placeholder; measure the nozzle)
@@ -116,6 +119,8 @@ class VTPSimulation:
         self.stepper = Stepper(self.rod, h=cfg.dt, self_contact=self.sc, plane=self.plane,
                                tol_x=cfg.newton_tol * self.h0, extras=extras)
         self.t = 0.0
+        self.H_ref = float(nozzle.position(0.0)[2] - self.plane.z0)  # starting stand-off of the exit above the bed
+        self.stopped = None
         self.birth = np.zeros(self.rod.n)
         self.frames = []
         self._last_ckpt = time.perf_counter()
@@ -233,6 +238,33 @@ class VTPSimulation:
 
     # ---------------------------------------------------------------- running and output
 
+    def pile_clearance(self):
+        """Height of the exit above the top of thread laid earlier that lies under the nozzle: thread more than two
+        starting stand-offs back along the thread (not the falling extrudate), within the tip radius plus a thread
+        diameter of the nozzle axis. inf when there is none."""
+        x, r = self.rod.x, self.rod.vertex_radius()
+        exit_ = x[-1]
+        arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(x[::-1], axis=0), axis=1))])[::-1]
+        d = self.nozzle.direction(self.t)
+        rel = x - exit_
+        radial = rel - (rel @ d)[:, None] * d[None, :]
+        under = (arc > 2.0 * self.H_ref) & (np.linalg.norm(radial, axis=1) <= self.cfg.nozzle_tip_radius + 2.0 * self.cfg.thread_radius)
+        if not np.any(under):
+            return np.inf
+        return float(exit_[2] - np.max(x[under, 2] + r[under]))
+
+    def pile_stop(self):
+        """The reason to stop when the pile under the nozzle leaves less than (1 - max_pile_fraction) of the starting
+        stand-off, else None."""
+        f = self.cfg.max_pile_fraction
+        if f is None:
+            return None
+        c = self.pile_clearance()
+        if c < (1.0 - f) * self.H_ref:
+            return (f"the pile under the nozzle is {c * 1e3:.2f} mm below the exit, less than "
+                    f"{(1.0 - f):.0%} of the {self.H_ref * 1e3:.2f} mm stand-off")
+        return None
+
     def run(self, duration):
         cfg = self.cfg
         n_steps = int(round(duration / cfg.dt))
@@ -242,6 +274,15 @@ class VTPSimulation:
             info = self.step()
             if k % every == 0:
                 self.frames.append(self._frame())
+            if k % 10 == 0:
+                reason = self.pile_stop()
+                if reason is not None:
+                    self.stopped = dict(t=self.t, reason=reason)
+                    if self.verbose:
+                        print(f"t={self.t * 1e3:8.1f} ms: {reason}; stopping", flush=True)
+                    if k % every != 0:
+                        self.frames.append(self._frame())
+                    break
             if self.verbose and k % max(1, n_steps // 20) == 0:
                 its = np.mean([h_.iterations for h_ in self.stepper.history[-200:]])
                 print(f"t={self.t * 1e3:8.1f} ms  n={self.rod.n:6d}  welds={len(self.welds):5d}  newton={its:4.1f}  "
@@ -269,6 +310,7 @@ class VTPSimulation:
                     soft_prescribed_steps=int(sum(h_.soft_prescribed for h_ in hist)),
                     prescribed_residual_max=float(max((h_.prescribed_residual for h_ in hist), default=0.0)),
                     tolerated_overlaps_max=int(max((h_.tolerated_overlaps for h_ in hist), default=0)),
+                    stopped=self.stopped,
                     steps_with_tolerated_overlaps=int(sum(h_.tolerated_overlaps > 0 for h_ in hist)),
                     material_status=self.card.status)
 
